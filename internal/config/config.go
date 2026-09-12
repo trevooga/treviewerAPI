@@ -1,0 +1,197 @@
+package config
+
+import (
+	"os"
+	"strconv"
+	"time"
+)
+
+type Config struct {
+	Server    ServerConfig
+	Database  DatabaseConfig
+	Kinopoisk KinopoiskConfig
+	Pleer     PleerConfig
+	Security  SecurityConfig
+	Redis     RedisConfig
+}
+
+type PleerConfig struct {
+	BaseURL string
+}
+
+type ServerConfig struct {
+	Host string
+	Port string
+}
+
+type DatabaseConfig struct {
+	URL string
+}
+
+type KinopoiskConfig struct {
+	APIKey  string
+	BaseURL string
+}
+
+type SecurityConfig struct {
+	CORSAllowedOrigins string
+
+	RateLimitRequests int
+	RateLimitWindow   time.Duration
+}
+
+func Load() Config {
+	return Config{
+		Server: ServerConfig{
+			Host: getEnv("SERVER_HOST", "0.0.0.0"),
+			Port: getEnv("SERVER_PORT", "8080"),
+		},
+
+		Database: DatabaseConfig{
+			URL: getEnv("DATABASE_URL", ""),
+		},
+
+		Kinopoisk: KinopoiskConfig{
+			APIKey: getEnv(
+				"KINOPOISK_API_KEY",
+				"",
+			),
+
+			BaseURL: getEnv(
+				"KINOPOISK_BASE_URL",
+				"https://api.kinopoisk.dev",
+			),
+		},
+
+		Security: SecurityConfig{
+			CORSAllowedOrigins: getEnv(
+				"CORS_ALLOWED_ORIGINS",
+				"http://localhost:3000",
+			),
+
+			RateLimitRequests: getEnvInt(
+				"RATE_LIMIT_REQUESTS",
+				100,
+			),
+
+			RateLimitWindow: getEnvDuration(
+				"RATE_LIMIT_WINDOW",
+				time.Minute,
+			),
+		},
+
+		Pleer: PleerConfig{
+			BaseURL: getEnv(
+				"PLEER_BASE_URL",
+				"https://pleer.video",
+			),
+		},
+
+		Redis: RedisConfig{
+			Addr: getEnv(
+				"REDIS_ADDR",
+				"127.0.0.1:6379",
+			),
+
+			Password: getEnv(
+				"REDIS_PASSWORD",
+				"",
+			),
+
+			DB: getEnvInt(
+				"REDIS_DB",
+				0,
+			),
+
+			PoolSize: getEnvInt(
+				"REDIS_POOL_SIZE",
+				20,
+			),
+
+			MinIdleConns: getEnvInt(
+				"REDIS_MIN_IDLE_CONNS",
+				5,
+			),
+
+			DialTimeout: getEnvDuration(
+				"REDIS_DIAL_TIMEOUT",
+				5*time.Second,
+			),
+
+			ReadTimeout: getEnvDuration(
+				"REDIS_READ_TIMEOUT",
+				2*time.Second,
+			),
+
+			WriteTimeout: getEnvDuration(
+				"REDIS_WRITE_TIMEOUT",
+				2*time.Second,
+			),
+
+			MovieCacheTTL: getEnvDuration(
+				"MOVIE_CACHE_TTL",
+				30*time.Minute,
+			),
+		},
+	}
+}
+
+func getEnv(key string, fallback string) string {
+	value := os.Getenv(key)
+
+	if value == "" {
+		return fallback
+	}
+
+	return value
+}
+
+func getEnvInt(key string, fallback int) int {
+	value := os.Getenv(key)
+
+	if value == "" {
+		return fallback
+	}
+
+	result, err := strconv.Atoi(value)
+
+	if err != nil {
+		return fallback
+	}
+
+	return result
+}
+
+func getEnvDuration(
+	key string,
+	fallback time.Duration,
+) time.Duration {
+
+	value := os.Getenv(key)
+
+	if value == "" {
+		return fallback
+	}
+
+	result, err := time.ParseDuration(value)
+
+	if err != nil {
+		return fallback
+	}
+
+	return result
+}
+
+type RedisConfig struct {
+	Addr         string
+	Password     string
+	DB           int
+	PoolSize     int
+	MinIdleConns int
+
+	DialTimeout  time.Duration
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
+
+	MovieCacheTTL time.Duration
+}
