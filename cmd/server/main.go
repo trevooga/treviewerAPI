@@ -13,6 +13,7 @@ import (
 	"github.com/joho/godotenv"
 
 	"cinema-api/internal/cache"
+	"cinema-api/internal/client"
 	"cinema-api/internal/client/kinopoisk"
 	"cinema-api/internal/config"
 	"cinema-api/internal/handler"
@@ -73,6 +74,39 @@ func main() {
 	movieCache := cache.NewRedisMovieCache(
 		redisClient,
 		cfg.Redis.MovieCacheTTL,
+	)
+
+	//Postgres
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	postgresClient, err := client.NewPGPool(ctx, cfg.Database)
+	if err != nil {
+		logger.Error(
+			"failed to establish connection to database",
+			"host", cfg.Database.URL,
+			"error", err,
+		)
+		os.Exit(1)
+	}
+
+	defer postgresClient.Close()
+
+	if err := postgresClient.Ping(ctx); err != nil {
+		logger.Error(
+			"unsuccessful ping to database",
+			"host", cfg.Database.URL,
+			"error", err,
+		)
+		os.Exit(1)
+	}
+
+	logger.Info(
+		"database connection established",
+		"host", cfg.Database.URL,
 	)
 
 	// KinopoiskDev

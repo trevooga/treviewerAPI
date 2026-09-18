@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"time"
@@ -25,7 +26,13 @@ type ServerConfig struct {
 }
 
 type DatabaseConfig struct {
-	URL string
+	URL         string
+	Port        string
+	User        string
+	Password    string
+	DB          string
+	MinPoolSize string
+	MaxPoolSize string
 }
 
 type KinopoiskConfig struct {
@@ -48,7 +55,13 @@ func Load() Config {
 		},
 
 		Database: DatabaseConfig{
-			URL: getEnv("DATABASE_URL", ""),
+			URL:         getEnv("DATABASE_URL", "127.0.0.1"),
+			Port:        getEnv("DATABASE_PORT", "5432"),
+			User:        getEnv("DATABASE_USER", "postgres"),
+			Password:    getEnv("DATABASE_PASSWORD", "postgres"),
+			DB:          getEnv("DATABASE_DB", "postgres"),
+			MinPoolSize: getEnv("DATABASE_MIN_POOLSIZE", "10"),
+			MaxPoolSize: getEnv("DATABASE_MAX_POOLSIZE", "30"),
 		},
 
 		Kinopoisk: KinopoiskConfig{
@@ -194,4 +207,15 @@ type RedisConfig struct {
 	WriteTimeout time.Duration
 
 	MovieCacheTTL time.Duration
+}
+
+func (cfg DatabaseConfig) ToDSN() string {
+	return fmt.Sprintf("postgres://%s:%s@%s/%s?pool_min_conns=%s&pool_max_conns=%s&sslmode=disable",
+		cfg.User,
+		cfg.Password,
+		cfg.URL,
+		cfg.DB,
+		cfg.MinPoolSize,
+		cfg.MaxPoolSize,
+	)
 }
