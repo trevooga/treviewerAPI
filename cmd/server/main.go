@@ -79,7 +79,7 @@ func main() {
 	//Postgres
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
-		5*time.Second,
+		10*time.Second,
 	)
 	defer cancel()
 
@@ -108,6 +108,13 @@ func main() {
 		"database connection established",
 		"host", cfg.Database.URL,
 	)
+
+	if err := service.Migrate(ctx, postgresClient); err != nil {
+		logger.Error("failed to migrate database", "error", err)
+		os.Exit(1)
+	}
+
+	logger.Info("database migrated")
 
 	// KinopoiskDev
 
@@ -199,13 +206,15 @@ func main() {
 				"error", err,
 			)
 
+			logger.Info("closing Postgres connection pool")
+			postgresClient.Close()
+
 			if closeErr := redisClient.Close(); closeErr != nil {
 				logger.Error(
 					"failed to close Redis connection",
 					"error", closeErr,
 				)
 			}
-
 			os.Exit(1)
 		}
 
