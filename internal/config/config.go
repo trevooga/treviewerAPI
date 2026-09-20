@@ -45,6 +45,9 @@ type SecurityConfig struct {
 
 	RateLimitRequests int
 	RateLimitWindow   time.Duration
+	UsernameHashKey   string
+	JWTSecret         string
+	JWTTTL            time.Duration
 }
 
 func Load() Config {
@@ -90,6 +93,21 @@ func Load() Config {
 			RateLimitWindow: getEnvDuration(
 				"RATE_LIMIT_WINDOW",
 				time.Minute,
+			),
+
+			UsernameHashKey: getEnv(
+				"USERNAME_HASH_KEY",
+				"",
+			),
+
+			JWTSecret: getEnv(
+				"JWT_SECRET",
+				"",
+			),
+
+			JWTTTL: getEnvDuration(
+				"JWT_TTL",
+				24*time.Hour,
 			),
 		},
 

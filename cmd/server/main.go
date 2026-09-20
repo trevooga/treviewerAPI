@@ -12,12 +12,14 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"cinema-api/internal/auth"
 	"cinema-api/internal/cache"
 	"cinema-api/internal/client"
 	"cinema-api/internal/client/kinopoisk"
 	"cinema-api/internal/config"
 	"cinema-api/internal/handler"
 	"cinema-api/internal/middleware"
+	"cinema-api/internal/repository"
 	"cinema-api/internal/router"
 	"cinema-api/internal/service"
 )
@@ -116,6 +118,24 @@ func main() {
 
 	logger.Info("database migrated")
 
+	repo := repository.New(postgresClient)
+
+	userService, err := service.NewUserService(repo, cfg.Security.UsernameHashKey)
+	if err != nil {
+		logger.Error("failed to create user service", "error", err)
+		os.Exit(1)
+	}
+	socialService := service.NewSocialService(repo)
+
+	tokens, err := auth.NewTokenManager(cfg.Security.JWTSecret, cfg.Security.JWTTTL)
+	if err != nil {
+		logger.Error("failed to create token manager", "error", err)
+		os.Exit(1)
+	}
+
+	userHandler := handler.NewUserHandler(userService, tokens, logger)
+	socialHandler := handler.NewSocialHandler(socialService, logger)
+
 	// KinopoiskDev
 
 	kinopoiskClient := kinopoisk.NewClient(
@@ -156,6 +176,11 @@ func main() {
 		cfg.Security.RateLimitWindow,
 	)
 
+	authRateLimiter := middleware.NewRateLimiter(
+		10,
+		time.Minute,
+	)
+
 	// Router
 
 	r := router.Setup(
@@ -163,7 +188,11 @@ func main() {
 		healthHandler,
 		movieHandler,
 		videoHandler,
+		userHandler,
+		socialHandler,
+		tokens,
 		rateLimiter,
+		authRateLimiter,
 		cfg.Security.CORSAllowedOrigins,
 	)
 
@@ -253,6 +282,9 @@ func main() {
 			"error", err,
 		)
 	}
+
+	logger.Info("closing Postgres connection pool")
+	postgresClient.Close()
 
 	logger.Info("cinema API stopped")
 }
