@@ -5,6 +5,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"cinema-api/internal/auth"
 	"cinema-api/internal/handler"
 	"cinema-api/internal/middleware"
 )
@@ -14,7 +15,11 @@ func Setup(
 	healthHandler *handler.HealthHandler,
 	movieHandler *handler.MovieHandler,
 	videoHandler *handler.VideoHandler,
+	userHandler *handler.UserHandler,
+	socialHandler *handler.SocialHandler,
+	tokens *auth.TokenManager,
 	rateLimiter *middleware.RateLimiter,
+	authRateLimiter *middleware.RateLimiter,
 	corsAllowedOrigins string,
 ) *gin.Engine {
 
@@ -76,6 +81,8 @@ func Setup(
 			movieHandler.GetMovie,
 		)
 	}
+
+	RegisterUserRoutes(api, userHandler, socialHandler, tokens, authRateLimiter)
 
 	return r
 }
