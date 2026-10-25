@@ -75,7 +75,7 @@ func Load() Config {
 
 			BaseURL: getEnv(
 				"KINOPOISK_BASE_URL",
-				"https://api.kinopoisk.dev",
+				"https://api.poiskkino.dev",
 			),
 		},
 
@@ -114,7 +114,7 @@ func Load() Config {
 		Pleer: PleerConfig{
 			BaseURL: getEnv(
 				"PLEER_BASE_URL",
-				"https://pleer.video",
+				"https://kinodivbox.github.io/iframe",
 			),
 		},
 

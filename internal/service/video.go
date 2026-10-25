@@ -21,7 +21,7 @@ func (s *VideoService) GetPlayerURL(
 	movieID int64,
 ) string {
 	return fmt.Sprintf(
-		"%s/%d",
+		"%s?id=%d",
 		s.baseURL,
 		movieID,
 	)

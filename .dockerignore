@@ -1,0 +1,11 @@
+.git
+.github
+.idea
+.vscode
+.env
+.env.*
+*.tar
+*.tar.gz
+coverage.out
+docker-compose*.yml
+README.md

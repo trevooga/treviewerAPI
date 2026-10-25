@@ -1,4 +1,16 @@
+# Секреты и локальные настройки
 .env
+.env.*
+!.env.example
 docker-compose.yml
-.dockerignore
+
+# Сборка и артефакты
 *.tar
+*.tar.gz
+/cinema-api
+*.exe
+coverage.out
+
+# IDE
+.idea/
+.vscode/

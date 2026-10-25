@@ -259,10 +259,51 @@ func (s *MovieService) SearchMovies(
 	request model.MovieSearchRequest,
 ) (*model.MovieSearchResult, error) {
 
-	return s.provider.SearchMovies(
-		ctx,
-		request,
+	s.logger.Debug(
+		"searching movies",
+		"query", request.Query,
+		"page", request.Page,
+		"limit", request.Limit,
+		"year_from", request.YearFrom,
+		"year_to", request.YearTo,
+		"rating_from", request.RatingFrom,
+		"rating_to", request.RatingTo,
+		"genres", request.Genres,
+		"countries", request.Countries,
+		"type", request.Type,
+		"sort_field", request.SortField,
+		"sort_type", request.SortType,
 	)
+
+	result, err := s.provider.SearchMovies(ctx, request)
+
+	if err != nil {
+		s.logger.Error(
+			"failed to search movies",
+			"query", request.Query,
+			"page", request.Page,
+			"limit", request.Limit,
+			"error", err,
+		)
+		return nil, err
+	}
+
+	if result == nil {
+		s.logger.Error(
+			"movie provider returned nil search result",
+			"query", request.Query,
+		)
+		return nil, errors.New("movie provider returned nil search result")
+	}
+
+	s.logger.Debug(
+		"movies search succeeded",
+		"query", request.Query,
+		"total", result.Total,
+		"returned", len(result.Docs),
+	)
+
+	return result, nil
 }
 
 // movieCacheKey возвращает ключ singleflight.

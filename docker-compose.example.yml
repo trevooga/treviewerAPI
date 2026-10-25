@@ -1,0 +1,36 @@
+# Пример запуска API вместе с PostgreSQL и Redis.
+#   cp docker-compose.example.yml docker-compose.yml
+#   cp .env.example .env   # и заполните значения
+#   docker compose up -d --build
+services:
+  api:
+    build: .
+    image: treviewer-api:latest
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres
+      REDIS_ADDR: redis:6379
+    ports:
+      # Наружу только на localhost: доступ извне — через reverse proxy (nginx/Apache).
+      - "127.0.0.1:9999:8080"
+    depends_on:
+      - postgres
+      - redis
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${DATABASE_USER}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD}
+      POSTGRES_DB: ${DATABASE_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+volumes:
+  pgdata:
