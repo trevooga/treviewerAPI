@@ -51,13 +51,6 @@ type Mark struct {
 	Score int16 `db:"score"`
 }
 
-type Comment struct {
-	ID         int64  `db:"id"`
-	UID        int64  `db:"uid"`
-	AuthorName string `db:"author_name"`
-	Text       string `db:"text"`
-}
-
 // ---------- SQL ----------
 
 // users
@@ -115,19 +108,9 @@ const qListMarks = `SELECT artid, mark AS score FROM f_marks
 
 // comments
 
-const qAddComment = `INSERT INTO f_comments (uid, artid, comment_text)
-	VALUES ($1, $2, $3) RETURNING id`
-
 const qUpdateComment = `UPDATE f_comments SET comment_text = $1 WHERE id = $2 AND uid = $3`
 
 const qDeleteComment = `DELETE FROM f_comments WHERE id = $1 AND uid = $2`
-
-const qListComments = `SELECT c.id, c.uid, u.display_name AS author_name, c.comment_text AS text
-	FROM f_comments c
-	JOIN u_credentials u ON u.id = c.uid
-	WHERE c.artid = $1
-	ORDER BY c.id DESC
-	LIMIT $2 OFFSET $3`
 
 // ---------- Repo ----------
 
@@ -279,14 +262,6 @@ func (r *Repo) ListMarks(ctx context.Context, uid int64, limit, offset int) ([]M
 
 // ---------- Comments ----------
 
-func (r *Repo) AddComment(ctx context.Context, uid, artid int64, text string) (int64, error) {
-	var id int64
-	if err := r.pool.QueryRow(ctx, qAddComment, uid, artid, text).Scan(&id); err != nil {
-		return 0, fmt.Errorf("add comment: %w", mapErr(err))
-	}
-	return id, nil
-}
-
 // UpdateComment меняет комментарий только если он принадлежит uid.
 func (r *Repo) UpdateComment(ctx context.Context, id, uid int64, text string) error {
 	return r.execOne(ctx, "update comment", qUpdateComment, text, id, uid)
@@ -295,8 +270,4 @@ func (r *Repo) UpdateComment(ctx context.Context, id, uid int64, text string) er
 // DeleteComment удаляет комментарий только если он принадлежит uid.
 func (r *Repo) DeleteComment(ctx context.Context, id, uid int64) error {
 	return r.execOne(ctx, "delete comment", qDeleteComment, id, uid)
-}
-
-func (r *Repo) ListComments(ctx context.Context, artid int64, limit, offset int) ([]Comment, error) {
-	return list(ctx, r, "list comments", pgx.RowToStructByName[Comment], qListComments, artid, limit, offset)
 }

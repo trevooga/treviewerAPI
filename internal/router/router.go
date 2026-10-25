@@ -15,8 +15,7 @@ func Setup(
 	healthHandler *handler.HealthHandler,
 	movieHandler *handler.MovieHandler,
 	videoHandler *handler.VideoHandler,
-	userHandler *handler.UserHandler,
-	socialHandler *handler.SocialHandler,
+	userHandlers UserHandlers,
 	tokens *auth.TokenManager,
 	rateLimiter *middleware.RateLimiter,
 	authRateLimiter *middleware.RateLimiter,
@@ -82,7 +81,7 @@ func Setup(
 		)
 	}
 
-	RegisterUserRoutes(api, userHandler, socialHandler, tokens, authRateLimiter)
+	RegisterUserRoutes(api, userHandlers, tokens, authRateLimiter)
 
 	return r
 }

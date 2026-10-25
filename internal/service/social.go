@@ -7,11 +7,12 @@ import (
 )
 
 type SocialService struct {
-	repo *repository.Repo
+	repo     *repository.Repo
+	antispam *Antispam
 }
 
-func NewSocialService(repo *repository.Repo) *SocialService {
-	return &SocialService{repo: repo}
+func NewSocialService(repo *repository.Repo, antispam *Antispam) *SocialService {
+	return &SocialService{repo: repo, antispam: antispam}
 }
 
 // ---------- Friends ----------
@@ -97,15 +98,22 @@ func (s *SocialService) ListMarks(ctx context.Context, uid int64, limit, offset 
 
 // ---------- Comments ----------
 
-func (s *SocialService) AddComment(ctx context.Context, uid, artid int64, text string) (int64, error) {
+// AddComment добавляет комментарий; parentID > 0 — ответ в ветке этого комментария.
+func (s *SocialService) AddComment(ctx context.Context, uid, artid int64, text string, parentID int64) (int64, error) {
 	if err := validateIDs(uid, artid); err != nil {
 		return 0, err
+	}
+	if parentID < 0 {
+		return 0, invalid("parent_id must not be negative")
 	}
 	text, err := validateComment(text)
 	if err != nil {
 		return 0, err
 	}
-	return s.repo.AddComment(ctx, uid, artid, text)
+	if err := s.antispam.Check(ctx, ActionComment, uid); err != nil {
+		return 0, err
+	}
+	return s.repo.AddThreadComment(ctx, uid, artid, text, parentID)
 }
 
 // EditComment: ErrNotFound, если комментария нет или он чужой.
@@ -115,6 +123,9 @@ func (s *SocialService) EditComment(ctx context.Context, id, uid int64, text str
 	}
 	text, err := validateComment(text)
 	if err != nil {
+		return err
+	}
+	if err := s.antispam.Check(ctx, ActionEditMessage, uid); err != nil {
 		return err
 	}
 	return s.repo.UpdateComment(ctx, id, uid, text)
@@ -128,10 +139,10 @@ func (s *SocialService) DeleteComment(ctx context.Context, id, uid int64) error 
 	return s.repo.DeleteComment(ctx, id, uid)
 }
 
-func (s *SocialService) ListComments(ctx context.Context, artid int64, limit, offset int) ([]repository.Comment, error) {
+func (s *SocialService) ListComments(ctx context.Context, artid int64, limit, offset int) ([]repository.ThreadComment, error) {
 	if err := validateIDs(artid); err != nil {
 		return nil, err
 	}
 	limit, offset = normalizePage(limit, offset)
-	return s.repo.ListComments(ctx, artid, limit, offset)
+	return s.repo.ListThreadComments(ctx, artid, limit, offset)
 }

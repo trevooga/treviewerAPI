@@ -49,8 +49,12 @@ Backend онлайн-кинотеатра **treviewer** на Go (Gin). API от�
 - Поиск фильмов с фильтрами по году, рейтингу, жанрам, странам и типу, сортировка и пагинация.
 - Подробная карточка фильма: описание, рейтинги, постер, жанры, страны, актёры.
 - Ссылка на онлайн-плеер kinodivbox для любого фильма по ID Кинопоиска.
-- Регистрация и вход по логину и паролю (bcrypt + JWT).
-- Избранное, оценки 1–10, друзья, комментарии к фильмам.
+- Регистрация и вход по логину и паролю (bcrypt + JWT в HttpOnly-куке на 30 дней).
+- Профили с аватаром, обложкой, любимым фильмом и тегами к фильмам; поиск людей.
+- Расширенные отзывы: семь критериев, рекомендация и текст; итоговая оценка — среднее.
+- Личные сообщения со сквозным шифрованием и настройкой «кто может писать».
+- Избранное, друзья, комментарии с ветками ответов.
+- Анти-спам по пользователю: лимиты на сообщения, правки, комментарии и загрузки.
 - Кэш фильмов в Redis и защита от одновременных одинаковых запросов (singleflight).
 - Rate limiting по IP (общий и отдельный, более строгий, для входа/регистрации).
 - CORS, заголовки безопасности, request id в каждом ответе, структурные логи (`slog`).
@@ -126,7 +130,8 @@ curl http://localhost:8080/health
 | `DATABASE_MIN_POOLSIZE` | `10`                                 |                    | Минимум соединений в пуле. |
 | `DATABASE_MAX_POOLSIZE` | `30`                                 |                    | Максимум соединений в пуле. |
 | `JWT_SECRET`            | —                                    | ✅                 | Секрет подписи токенов, **минимум 32 байта**. `openssl rand -hex 32`. |
-| `JWT_TTL`               | `24h`                                |                    | Срок жизни токена (`30m`, `12h`, `72h`…). |
+| `JWT_TTL`               | `720h`                               |                    | Срок жизни сессии и токена (`24h`, `168h`, `720h`…). |
+| `COOKIE_SECURE`         | `true`                               |                    | Флаг `Secure` у куки сессии. `false` — только для локальной разработки по HTTP. |
 | `USERNAME_HASH_KEY`     | —                                    | ✅                 | Ключ хеширования логинов, **минимум 16 байт**, отличается от `JWT_SECRET`. **Не меняйте после запуска** — пользователи не смогут войти. |
 | `CORS_ALLOWED_ORIGINS`  | `http://localhost:3000`              | ✅                 | Origin фронтенда через запятую, без `/` в конце, например `https://example.com`. `*` — разрешить всем (не для production). |
 | `RATE_LIMIT_REQUESTS`   | `100`                                |                    | Сколько запросов разрешено одному IP за окно. |
@@ -313,20 +318,22 @@ server {
 ## Аутентификация
 
 1. Зарегистрируйтесь: `POST /api/v1/auth/register`.
-2. Войдите: `POST /api/v1/auth/login` → в ответе `token`.
-3. Передавайте токен в заголовке каждого защищённого запроса:
+2. Войдите: `POST /api/v1/auth/login`. Сервер ставит **HttpOnly-куку** `treviewer_session` на `JWT_TTL` (по умолчанию 30 дней) и возвращает тот же `token` в теле.
+3. Дальше подходит любой способ:
+   - **браузер** — кука отправляется сама. Изменяющие запросы (`POST`, `PUT`, `PATCH`, `DELETE`) с кукой должны нести заголовок `X-Requested-With: treviewer` — это защита от CSRF;
+   - **скрипты и приложения** — заголовок `Authorization: Bearer <token>`.
+4. Выход: `POST /api/v1/auth/logout` удаляет куку.
 
-```http
-Authorization: Bearer <token>
-```
-
-Токен живёт `JWT_TTL` (по умолчанию 24 часа). На `/auth/*` действует отдельный лимит — 10 запросов в минуту с IP.
+Кука `SameSite=Strict`, `HttpOnly`, `Secure` (если `COOKIE_SECURE=true`): JavaScript страницы её не видит, а другие сайты не могут отправить её вместе со своими запросами. На `/auth/*` действует отдельный лимит — 10 запросов в минуту с IP.
 
 В примерах ниже:
 
 ```bash
 API=http://localhost:8080
-TOKEN=<token из /auth/login>
+# вход с сохранением куки в cookies.txt
+curl -c cookies.txt -X POST $API/api/v1/auth/login -H "Content-Type: application/json" \
+  -d '{"username":"neo","password":"follow-the-white-rabbit"}'
+TOKEN=<token из ответа>   # для примеров с Authorization: Bearer
 ```
 
 ---
@@ -344,8 +351,14 @@ TOKEN=<token из /auth/login>
 | PATCH  | `/api/v1/comments/:id`               |  ✅  | Изменить свой комментарий |
 | DELETE | `/api/v1/comments/:id`               |  ✅  | Удалить свой комментарий |
 | POST   | `/api/v1/auth/register`              |      | Регистрация |
-| POST   | `/api/v1/auth/login`                 |      | Вход |
+| POST   | `/api/v1/auth/login`                 |      | Вход (ставит куку сессии) |
+| POST   | `/api/v1/auth/logout`                |      | Выход (удаляет куку) |
 | GET    | `/api/v1/users/:id`                  |      | Публичный профиль |
+| GET    | `/api/v1/users/search?q=`            |  ✅  | Поиск людей |
+| GET    | `/api/v1/users/:id/avatar`, `/banner`|      | Аватар и обложка |
+| GET    | `/api/v1/users/:id/reviews`          |      | Отзывы пользователя |
+| GET    | `/api/v1/users/:id/tags`             |      | Теги пользователя |
+| GET    | `/api/v1/users/:id/public-key`       |  ✅  | Публичный ключ для шифрования |
 | GET    | `/api/v1/me`                         |  ✅  | Мой профиль |
 | PATCH  | `/api/v1/me`                         |  ✅  | Сменить отображаемое имя |
 | PUT    | `/api/v1/me/password`                |  ✅  | Сменить пароль |
@@ -359,6 +372,16 @@ TOKEN=<token из /auth/login>
 | GET    | `/api/v1/me/friends`                 |  ✅  | Мои друзья |
 | POST   | `/api/v1/me/friends`                 |  ✅  | Добавить друга |
 | DELETE | `/api/v1/me/friends/:id`             |  ✅  | Удалить друга |
+| PATCH  | `/api/v1/me/settings`                |  ✅  | Кто может писать, любимый фильм |
+| PUT/DELETE | `/api/v1/me/media/:kind`         |  ✅  | Аватар (`avatar`) и обложка (`banner`) |
+| GET/PUT | `/api/v1/me/keys`                   |  ✅  | Ключи шифрования сообщений |
+| GET/PUT/DELETE | `/api/v1/me/reviews[/:artid]` |  ✅  | Расширенные отзывы |
+| PUT/DELETE | `/api/v1/me/tags/:artid`         |  ✅  | Теги к фильмам |
+| GET    | `/api/v1/me/conversations`           |  ✅  | Диалоги |
+| GET/POST | `/api/v1/me/conversations/:id/messages` | ✅ | Сообщения диалога / отправить |
+| POST   | `/api/v1/me/conversations/:id/read`  |  ✅  | Прочитать диалог |
+| PATCH/DELETE | `/api/v1/me/messages/:id`      |  ✅  | Изменить / удалить своё сообщение |
+| GET    | `/api/v1/me/messages/updates?since=` |  ✅  | Изменения для опроса |
 
 `:id` и `:artid` у фильмов — **ID Кинопоиска** (например, `258687` — «Интерстеллар»).
 
@@ -550,27 +573,7 @@ curl -X POST $API/api/v1/auth/login \
 
 `401 INVALID_CREDENTIALS` — неверный логин или пароль (API не сообщает, что именно).
 
-#### `GET /api/v1/users/:id` — публичный профиль
-
-```bash
-curl $API/api/v1/users/1
-```
-
-```json
-{ "data": { "id": 1, "display_name": "Нео", "profile_pic": "" }, "request_id": "..." }
-```
-
 ### Профиль текущего пользователя
-
-#### `GET /api/v1/me`
-
-```bash
-curl $API/api/v1/me -H "Authorization: Bearer $TOKEN"
-```
-
-```json
-{ "data": { "id": 1, "display_name": "Нео", "profile_pic": "" }, "request_id": "..." }
-```
 
 #### `PATCH /api/v1/me` — сменить имя
 
@@ -697,17 +700,26 @@ curl "$API/api/v1/movies/258687/comments?page=1&limit=50"
 ```json
 {
   "data": [
-    { "id": 3, "user_id": 1, "author_name": "Нео", "text": "Лучший фильм Нолана" }
+    { "id": 3, "user_id": 1, "author_name": "Нео", "text": "Лучший фильм Нолана", "parent_id": 0, "created_at": "2026-10-26T02:20:00Z" },
+    { "id": 4, "user_id": 2, "author_name": "Тринити", "text": "Согласна", "parent_id": 3, "created_at": "2026-10-26T02:21:00Z" }
   ],
   "request_id": "..."
 }
 ```
 
+`parent_id` = 0 — корневой комментарий, иначе id корня ветки.
+
 #### `POST /api/v1/movies/:id/comments` — добавить (1–300 символов)
+
+Чтобы ответить в ветке, передайте `parent_id` любого комментария этой ветки — ответ привяжется к её корню.
 
 ```bash
 curl -X POST $API/api/v1/movies/258687/comments -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"text":"Лучший фильм Нолана"}'
+
+# ответ в ветке
+curl -X POST $API/api/v1/movies/258687/comments -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"text":"Согласна","parent_id":3}'
 ```
 
 ```json
@@ -729,6 +741,189 @@ curl -X DELETE $API/api/v1/comments/3 -H "Authorization: Bearer $TOKEN"
 
 Оба возвращают `204 No Content`; чужой комментарий — `404 NOT_FOUND`.
 
+### Профили и настройки
+
+#### `GET /api/v1/users/:id` — публичный профиль
+
+Гость получает публичные поля. Вошедший пользователь — ещё `can_message` (можно ли ему писать этому человеку) и `is_friend` (добавил ли он его в друзья).
+
+```bash
+curl $API/api/v1/users/1
+```
+
+```json
+{
+  "data": {
+    "id": 1,
+    "display_name": "Нео",
+    "avatar_url": "/api/v1/users/1/avatar?v=1792970000",
+    "banner_url": "/api/v1/users/1/banner?v=1792970000",
+    "favorite_movie_id": 258687,
+    "can_message": true,
+    "is_friend": false,
+    "has_keys": true
+  },
+  "request_id": "..."
+}
+```
+
+`avatar_url` и `banner_url` пустые, если картинка не загружена. `has_keys` — включены ли у человека сообщения (он хотя бы раз входил после обновления).
+
+#### `GET /api/v1/users/search?q=нео` — поиск людей (нужен вход)
+
+Ищет по части отображаемого имени (2–50 символов) и по точному логину. До 20 результатов.
+
+```json
+{ "data": [{ "id": 1, "display_name": "Нео", "avatar_url": "" }], "request_id": "..." }
+```
+
+#### `GET /api/v1/me` — мой профиль
+
+Как публичный профиль, плюс `message_policy`.
+
+#### `PATCH /api/v1/me/settings` — кто может писать и любимый фильм
+
+```bash
+curl -X PATCH $API/api/v1/me/settings -b cookies.txt -H "X-Requested-With: treviewer" \
+  -H "Content-Type: application/json" -d '{"message_policy":"friends","favorite_movie_id":258687}'
+```
+
+`message_policy`: `all` — все, `friends` — только те, кого вы добавили в друзья, `nobody` — никто. `favorite_movie_id: 0` убирает любимый фильм.
+
+#### Аватар и обложка
+
+| Метод | Путь | Описание |
+| ----- | ---- | -------- |
+| PUT | `/api/v1/me/media/avatar` | Загрузить аватар (тело — JPEG или PNG до 5 МиБ) |
+| PUT | `/api/v1/me/media/banner` | Загрузить обложку профиля |
+| DELETE | `/api/v1/me/media/:kind` | Убрать картинку |
+| GET | `/api/v1/users/:id/avatar` | Аватар (JPEG, публично) |
+| GET | `/api/v1/users/:id/banner` | Обложка (JPEG, публично) |
+
+```bash
+curl -X PUT $API/api/v1/me/media/avatar -b cookies.txt -H "X-Requested-With: treviewer" \
+  -H "Content-Type: image/jpeg" --data-binary @photo.jpg
+```
+
+Сервер проверяет размеры до декодирования (16–4096 px), вырезает центр нужных пропорций, уменьшает аватар до **256×256**, обложку до **1500×500** и перекодирует в JPEG. Перекодирование убирает EXIF и любые вложенные данные. Фронтенд дополнительно уменьшает картинку в браузере, поэтому на сервер уходит несколько десятков КБ.
+
+### Расширенные отзывы
+
+Оценка фильма складывается из семи критериев 1–10. Итог `overall` — среднее, округлённое до десятых (считает БД).
+
+| Поле | Критерий |
+| ---- | -------- |
+| `atmosphere` | Атмосфера |
+| `sound` | Звук и музыка |
+| `acting` | Игра актёров |
+| `graphics` | Графика |
+| `sets` | Декорации |
+| `plot` | Сюжет |
+| `complexity` | Сложность сюжета |
+| `recommend` | Рекомендует ли фильм (`true`/`false`) |
+| `text` | Текст отзыва, до 2000 символов (необязательно) |
+
+| Метод | Путь | Описание |
+| ----- | ---- | -------- |
+| PUT | `/api/v1/me/reviews/:artid` | Поставить или изменить отзыв |
+| GET | `/api/v1/me/reviews/:artid` | Мой отзыв на фильм (404 — нет) |
+| GET | `/api/v1/me/reviews` | Мои отзывы |
+| DELETE | `/api/v1/me/reviews/:artid` | Удалить отзыв |
+| GET | `/api/v1/users/:id/reviews` | Отзывы пользователя (публично) |
+
+```bash
+curl -X PUT $API/api/v1/me/reviews/258687 -b cookies.txt -H "X-Requested-With: treviewer" \
+  -H "Content-Type: application/json" \
+  -d '{"atmosphere":10,"sound":10,"acting":9,"graphics":9,"sets":8,"plot":9,"complexity":8,"recommend":true,"text":"Саундтрек — отдельный персонаж"}'
+```
+
+```json
+{
+  "data": {
+    "art_id": 258687, "atmosphere": 10, "sound": 10, "acting": 9, "graphics": 9,
+    "sets": 8, "plot": 9, "complexity": 8, "recommend": true,
+    "text": "Саундтрек — отдельный персонаж", "overall": 9, "updated_at": "2026-10-26T02:30:00Z"
+  },
+  "request_id": "..."
+}
+```
+
+### Теги к фильмам
+
+Подпись, которая показывается над постером фильма в профиле. Текст до 24 символов, цвет `#RRGGBB`, стили `bold`, `glow` (свечение), `pixel` (пиксельный «майнкрафт» шрифт), `underline`.
+
+| Метод | Путь | Описание |
+| ----- | ---- | -------- |
+| PUT | `/api/v1/me/tags/:artid` | Поставить или изменить тег |
+| DELETE | `/api/v1/me/tags/:artid` | Убрать тег |
+| GET | `/api/v1/users/:id/tags` | Теги пользователя (публично) |
+
+```bash
+curl -X PUT $API/api/v1/me/tags/326 -b cookies.txt -H "X-Requested-With: treviewer" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"Самая лютая шляпа","color":"#e5484d","bold":true,"glow":false,"pixel":false,"underline":false}'
+```
+
+### Личные сообщения (сквозное шифрование)
+
+Сервер хранит и пересылает **только шифротекст**. Расшифровать сообщения могут лишь собеседники.
+
+**Как это устроено**
+
+1. При первом входе браузер создаёт пару ключей ECDH P-256. Закрытый ключ шифруется ключом, выведенным из пароля (PBKDF2-SHA256, 600 000 итераций → AES-GCM), и только в таком виде отправляется на сервер (`PUT /me/keys`). В браузере закрытый ключ хранится в IndexedDB как неизвлекаемый `CryptoKey`.
+2. Ключ диалога = HKDF-SHA256(ECDH(мой закрытый, его публичный)) — одинаковый у обоих собеседников.
+3. Каждое сообщение шифруется AES-256-GCM со случайным IV. В дополнительные данные (AAD) записаны id отправителя и получателя: сервер не может выдать сообщение за чужое.
+4. На новом устройстве закрытый ключ скачивается (`GET /me/keys`) и открывается паролем. При смене пароля клиент перешифровывает его новым паролем.
+
+| Метод | Путь | Описание |
+| ----- | ---- | -------- |
+| GET / PUT | `/api/v1/me/keys` | Мой публичный и зашифрованный закрытый ключ |
+| GET | `/api/v1/users/:id/public-key` | Публичный ключ собеседника |
+| GET | `/api/v1/me/conversations` | Диалоги: собеседник, последнее сообщение, непрочитанные |
+| GET | `/api/v1/me/conversations/:id/messages?before=` | Сообщения диалога (по 50, от новых к старым) |
+| POST | `/api/v1/me/conversations/:id/messages` | Отправить `{ciphertext, iv}` |
+| POST | `/api/v1/me/conversations/:id/read` | Отметить входящие прочитанными |
+| PATCH | `/api/v1/me/messages/:id` | Изменить своё сообщение (новый шифротекст) |
+| DELETE | `/api/v1/me/messages/:id` | Удалить своё сообщение у обоих |
+| GET | `/api/v1/me/messages/updates?since=` | Новые, изменённые, прочитанные и удалённые сообщения после `since` (RFC 3339) |
+
+```json
+{
+  "data": {
+    "id": 42, "sender_id": 1, "recipient_id": 2,
+    "ciphertext": "6xJwWMotO3DNGu8Q2skLg8AUSGIR9eXj…", "iv": "zGbjdUUYKxIYE1Bg",
+    "created_at": "2026-10-26T02:22:00Z", "edited_at": null, "read_at": null,
+    "deleted": false, "updated_at": "2026-10-26T02:22:00.123456Z"
+  },
+  "request_id": "..."
+}
+```
+
+Внутри шифротекста — JSON `{"v":1,"text":"…"}` или `{"v":1,"text":"…","movie":{"id":258687,"name":"…","mark":9}}` для «Поделиться». Текст до 2000 символов, шифротекст до 12 КиБ.
+
+| Код | Когда |
+| --- | ----- |
+| `403 MESSAGES_FORBIDDEN` | Получатель ограничил сообщения (`friends`/`nobody`) |
+| `409 RECIPIENT_NO_KEYS` | Получатель ещё не входил после включения шифрования |
+| `429 SPAM_LIMIT` | Превышен лимит отправки или правок (см. ниже), в заголовке `Retry-After` |
+
+**Что видит сервер:** кто кому и когда писал, размер сообщений, отметки о прочтении. **Чего не видит:** текст, фильмы в сообщениях, уведомления (они хранятся только в браузере, зашифрованными локальным ключом).
+
+### Анти-спам
+
+Помимо общего лимита по IP, действия считаются по пользователю в Redis (при недоступности Redis — в памяти процесса), поэтому лимит нельзя обойти сменой IP.
+
+| Действие | Лимиты |
+| -------- | ------ |
+| Отправка сообщения | 5 за 10 с, 40 в минуту, 600 в сутки |
+| Новый собеседник | 15 в сутки |
+| Правка или удаление сообщения, правка комментария | 10 в минуту, 60 в час |
+| Комментарий | 5 в минуту, 60 в час |
+| Загрузка аватара/обложки | 10 в час |
+| Отзывы, теги, настройки | 30 в минуту |
+| Поиск людей | 30 в минуту |
+| Сохранение ключей | 10 в час |
+
 ## Ограничения и валидация
 
 | Что                         | Ограничение |
@@ -737,8 +932,13 @@ curl -X DELETE $API/api/v1/comments/3 -H "Authorization: Bearer $TOKEN"
 | Логин                       | `^[a-z0-9_]{3,32}$` (приводится к нижнему регистру) |
 | Пароль                      | 8+ символов, ≤ 72 байт (ограничение bcrypt) |
 | Отображаемое имя            | 1–50 символов |
+| Поиск людей                 | 2–50 символов, до 20 результатов |
 | Комментарий                 | 1–300 символов |
-| Оценка                      | целое 1–10 |
+| Оценка, критерий отзыва     | целое 1–10 |
+| Отзыв                       | до 2000 символов |
+| Тег                         | 1–24 символа, цвет `#RRGGBB` |
+| Сообщение                   | до 2000 символов текста, шифротекст до 12 КиБ |
+| Аватар / обложка            | JPEG или PNG до 5 МиБ, 16–4096 px; хранится 256×256 / 1500×500 |
 | Пагинация списков           | `limit` ≤ 100 |
 | Пагинация поиска            | `limit` ≤ 50 |
 | Rate limit (общий)          | `RATE_LIMIT_REQUESTS` за `RATE_LIMIT_WINDOW` с IP |

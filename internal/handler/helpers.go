@@ -57,7 +57,21 @@ func bindJSON(c *gin.Context, dst any) bool {
 func handleServiceError(c *gin.Context, logger *slog.Logger, err error) {
 	requestID := middleware.GetRequestID(c)
 
+	var limited *service.RateLimitError
+
 	switch {
+	case errors.As(err, &limited):
+		seconds := int(limited.RetryAfter.Seconds()) + 1
+		c.Header("Retry-After", strconv.Itoa(seconds))
+		response.ErrorResponseJSON(c, http.StatusTooManyRequests, "SPAM_LIMIT",
+			"Too many actions, try again in "+strconv.Itoa(seconds)+" s", requestID)
+
+	case errors.Is(err, service.ErrMessagesForbidden):
+		response.ErrorResponseJSON(c, http.StatusForbidden, "MESSAGES_FORBIDDEN", "User does not accept messages from you", requestID)
+
+	case errors.Is(err, service.ErrNoKeys):
+		response.ErrorResponseJSON(c, http.StatusConflict, "RECIPIENT_NO_KEYS", "Recipient has not set up encrypted messages yet", requestID)
+
 	case errors.Is(err, service.ErrInvalidInput):
 		message := strings.TrimPrefix(err.Error(), service.ErrInvalidInput.Error()+": ")
 		response.ErrorResponseJSON(c, http.StatusBadRequest, "INVALID_INPUT", message, requestID)

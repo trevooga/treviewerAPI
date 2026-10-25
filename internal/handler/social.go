@@ -3,6 +3,7 @@ package handler
 import (
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -33,10 +34,12 @@ type markResponse struct {
 }
 
 type commentResponse struct {
-	ID         int64  `json:"id"`
-	UserID     int64  `json:"user_id"`
-	AuthorName string `json:"author_name"`
-	Text       string `json:"text"`
+	ID         int64     `json:"id"`
+	UserID     int64     `json:"user_id"`
+	AuthorName string    `json:"author_name"`
+	Text       string    `json:"text"`
+	ParentID   int64     `json:"parent_id"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 func toMarkResponses(marks []repository.Mark) []markResponse {
@@ -47,7 +50,7 @@ func toMarkResponses(marks []repository.Mark) []markResponse {
 	return out
 }
 
-func toCommentResponses(comments []repository.Comment) []commentResponse {
+func toCommentResponses(comments []repository.ThreadComment) []commentResponse {
 	out := make([]commentResponse, 0, len(comments))
 	for _, cm := range comments {
 		out = append(out, commentResponse{
@@ -55,6 +58,8 @@ func toCommentResponses(comments []repository.Comment) []commentResponse {
 			UserID:     cm.UID,
 			AuthorName: cm.AuthorName,
 			Text:       cm.Text,
+			ParentID:   cm.ParentID,
+			CreatedAt:  cm.CreatedAt,
 		})
 	}
 	return out
@@ -302,7 +307,8 @@ func (h *SocialHandler) ListComments(c *gin.Context) {
 
 // AddComment добавляет комментарий к фильму.
 //
-// POST /api/v1/movies/:id/comments   {"text": "..."}
+// POST /api/v1/movies/:id/comments   {"text": "...", "parent_id": 12}
+// parent_id необязателен: с ним комментарий становится ответом в ветке.
 func (h *SocialHandler) AddComment(c *gin.Context) {
 	uid, ok := currentUID(c)
 	if !ok {
@@ -314,13 +320,14 @@ func (h *SocialHandler) AddComment(c *gin.Context) {
 	}
 
 	var req struct {
-		Text string `json:"text"`
+		Text     string `json:"text"`
+		ParentID int64  `json:"parent_id"`
 	}
 	if !bindJSON(c, &req) {
 		return
 	}
 
-	id, err := h.social.AddComment(c.Request.Context(), uid, artID, req.Text)
+	id, err := h.social.AddComment(c.Request.Context(), uid, artID, req.Text, req.ParentID)
 	if err != nil {
 		handleServiceError(c, h.logger, err)
 		return

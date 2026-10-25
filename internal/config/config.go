@@ -48,6 +48,8 @@ type SecurityConfig struct {
 	UsernameHashKey   string
 	JWTSecret         string
 	JWTTTL            time.Duration
+	// CookieSecure ставит флаг Secure на куку сессии. Выключайте только для локальной разработки по HTTP.
+	CookieSecure bool
 }
 
 func Load() Config {
@@ -107,7 +109,12 @@ func Load() Config {
 
 			JWTTTL: getEnvDuration(
 				"JWT_TTL",
-				24*time.Hour,
+				30*24*time.Hour,
+			),
+
+			CookieSecure: getEnvBool(
+				"COOKIE_SECURE",
+				true,
 			),
 		},
 
@@ -174,6 +181,14 @@ func getEnv(key string, fallback string) string {
 		return fallback
 	}
 
+	return value
+}
+
+func getEnvBool(key string, fallback bool) bool {
+	value, err := strconv.ParseBool(os.Getenv(key))
+	if err != nil {
+		return fallback
+	}
 	return value
 }
 
