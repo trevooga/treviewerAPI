@@ -28,6 +28,11 @@ func NewTokenManager(secret string, ttl time.Duration) (*TokenManager, error) {
 	return &TokenManager{secret: []byte(secret), ttl: ttl}, nil
 }
 
+// TTL — срок жизни выпускаемых токенов.
+func (m *TokenManager) TTL() time.Duration {
+	return m.ttl
+}
+
 // Issue выпускает подписанный токен, в котором лежит только id пользователя и срок действия.
 func (m *TokenManager) Issue(uid int64) (string, error) {
 	now := time.Now()

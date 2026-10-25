@@ -15,21 +15,46 @@ import (
 )
 
 type UserHandler struct {
-	users  *service.UserService
-	tokens *auth.TokenManager
-	logger *slog.Logger
+	users        *service.UserService
+	tokens       *auth.TokenManager
+	logger       *slog.Logger
+	cookieSecure bool
 }
 
 func NewUserHandler(
 	users *service.UserService,
 	tokens *auth.TokenManager,
 	logger *slog.Logger,
+	cookieSecure bool,
 ) *UserHandler {
 	return &UserHandler{
-		users:  users,
-		tokens: tokens,
-		logger: logger,
+		users:        users,
+		tokens:       tokens,
+		logger:       logger,
+		cookieSecure: cookieSecure,
 	}
+}
+
+// setSessionCookie кладёт JWT в HttpOnly-куку, чтобы вход переживал закрытие браузера.
+// SameSite=Strict не даёт другим сайтам отправлять её вместе со своими запросами.
+func (h *UserHandler) setSessionCookie(c *gin.Context, token string, maxAge int) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     middleware.SessionCookie,
+		Value:    token,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   h.cookieSecure,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// Logout удаляет куку сессии.
+//
+// POST /api/v1/auth/logout
+func (h *UserHandler) Logout(c *gin.Context) {
+	h.setSessionCookie(c, "", -1)
+	c.Status(http.StatusNoContent)
 }
 
 type userResponse struct {
@@ -130,6 +155,8 @@ func (h *UserHandler) Login(c *gin.Context) {
 		return
 	}
 
+	h.setSessionCookie(c, token, int(h.tokens.TTL().Seconds()))
+
 	response.JSON(
 		c,
 		http.StatusOK,
@@ -139,42 +166,6 @@ func (h *UserHandler) Login(c *gin.Context) {
 		},
 		requestID,
 	)
-}
-
-// GetMe возвращает профиль текущего пользователя.
-//
-// GET /api/v1/me
-func (h *UserHandler) GetMe(c *gin.Context) {
-	uid, ok := currentUID(c)
-	if !ok {
-		return
-	}
-
-	user, err := h.users.GetProfile(c.Request.Context(), uid)
-	if err != nil {
-		handleServiceError(c, h.logger, err)
-		return
-	}
-
-	response.JSON(c, http.StatusOK, toUserResponse(user), middleware.GetRequestID(c))
-}
-
-// GetUser возвращает публичный профиль пользователя.
-//
-// GET /api/v1/users/:id
-func (h *UserHandler) GetUser(c *gin.Context) {
-	id, ok := pathID(c, "id")
-	if !ok {
-		return
-	}
-
-	user, err := h.users.GetProfile(c.Request.Context(), id)
-	if err != nil {
-		handleServiceError(c, h.logger, err)
-		return
-	}
-
-	response.JSON(c, http.StatusOK, toUserResponse(user), middleware.GetRequestID(c))
 }
 
 // UpdateMe меняет отображаемое имя.
@@ -250,6 +241,7 @@ func (h *UserHandler) DeleteMe(c *gin.Context) {
 		return
 	}
 
+	h.setSessionCookie(c, "", -1)
 	c.Status(http.StatusNoContent)
 }
 

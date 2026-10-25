@@ -125,7 +125,10 @@ func main() {
 		logger.Error("failed to create user service", "error", err)
 		os.Exit(1)
 	}
-	socialService := service.NewSocialService(repo)
+	antispam := service.NewAntispam(cache.NewQuota(redisClient), logger)
+	socialService := service.NewSocialService(repo, antispam)
+	profileService := service.NewProfileService(repo, userService, antispam)
+	messageService := service.NewMessageService(repo, profileService, antispam)
 
 	tokens, err := auth.NewTokenManager(cfg.Security.JWTSecret, cfg.Security.JWTTTL)
 	if err != nil {
@@ -133,8 +136,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	userHandler := handler.NewUserHandler(userService, tokens, logger)
-	socialHandler := handler.NewSocialHandler(socialService, logger)
+	userHandlers := router.UserHandlers{
+		User:     handler.NewUserHandler(userService, tokens, logger, cfg.Security.CookieSecure),
+		Social:   handler.NewSocialHandler(socialService, logger),
+		Profile:  handler.NewProfileHandler(profileService, logger),
+		Messages: handler.NewMessageHandler(messageService, profileService, logger),
+	}
 
 	// KinopoiskDev
 
@@ -188,8 +195,7 @@ func main() {
 		healthHandler,
 		movieHandler,
 		videoHandler,
-		userHandler,
-		socialHandler,
+		userHandlers,
 		tokens,
 		rateLimiter,
 		authRateLimiter,

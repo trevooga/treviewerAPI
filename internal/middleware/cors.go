@@ -36,6 +36,7 @@ func CORS(allowedOrigins string) gin.HandlerFunc {
 			"Accept",
 			"Authorization",
 			"X-Request-ID",
+			"X-Requested-With",
 		},
 
 		// Заголовки, доступные JavaScript-коду браузера.

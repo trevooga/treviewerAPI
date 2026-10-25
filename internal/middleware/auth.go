@@ -10,21 +10,25 @@ import (
 	"cinema-api/internal/response"
 )
 
-const userIDKey = "user_id"
+const (
+	userIDKey = "user_id"
 
-// RequireAuth пропускает запрос только с валидным заголовком
-// Authorization: Bearer <token> и кладёт id пользователя в контекст.
-// Достать его можно через GetUserID.
+	// SessionCookie — HttpOnly-кука с JWT. JavaScript страницы её не видит.
+	SessionCookie = "treviewer_session"
+
+	// CSRFHeader обязателен для изменяющих запросов с кукой. Чужой сайт не может
+	// добавить свой заголовок без CORS-разрешения, поэтому подделать запрос не выйдет.
+	CSRFHeader = "X-Requested-With"
+	CSRFValue  = "treviewer"
+)
+
+// RequireAuth пропускает запрос только с валидной сессией и кладёт id пользователя
+// в контекст. Сессия берётся из заголовка Authorization: Bearer <token>
+// или из куки treviewer_session. Достать id можно через GetUserID.
 func RequireAuth(tokens *auth.TokenManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		token, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
-		if !ok || token == "" {
-			abortUnauthorized(c)
-			return
-		}
-
-		uid, err := tokens.Parse(token)
-		if err != nil {
+		uid, ok := authenticate(c, tokens)
+		if !ok {
 			abortUnauthorized(c)
 			return
 		}
@@ -34,7 +38,39 @@ func RequireAuth(tokens *auth.TokenManager) gin.HandlerFunc {
 	}
 }
 
-// GetUserID возвращает id пользователя, положенный RequireAuth.
+// OptionalAuth определяет пользователя, если сессия есть, но пускает и гостей.
+func OptionalAuth(tokens *auth.TokenManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if uid, ok := authenticate(c, tokens); ok {
+			c.Set(userIDKey, uid)
+		}
+		c.Next()
+	}
+}
+
+func authenticate(c *gin.Context, tokens *auth.TokenManager) (int64, bool) {
+	if token, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer "); ok && token != "" {
+		uid, err := tokens.Parse(token)
+		return uid, err == nil
+	}
+
+	token, err := c.Cookie(SessionCookie)
+	if err != nil || token == "" {
+		return 0, false
+	}
+	if !isSafeMethod(c.Request.Method) && c.GetHeader(CSRFHeader) != CSRFValue {
+		return 0, false
+	}
+
+	uid, err := tokens.Parse(token)
+	return uid, err == nil
+}
+
+func isSafeMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+}
+
+// GetUserID возвращает id пользователя, положенный RequireAuth или OptionalAuth.
 func GetUserID(c *gin.Context) (int64, bool) {
 	value, exists := c.Get(userIDKey)
 	if !exists {
