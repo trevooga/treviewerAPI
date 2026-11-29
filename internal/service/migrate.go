@@ -152,6 +152,16 @@ var schema = []string{
 
 	// PostgreSQL delivers these notifications only after commit and coalesces
 	// repeated notifications for the same participant within a transaction.
+	`CREATE OR REPLACE FUNCTION treviewer_notify_account_deleted() RETURNS trigger
+		LANGUAGE plpgsql AS $$
+		BEGIN
+			PERFORM pg_notify('` + realtime.Channel + `', '` + realtime.AccountDeletedPrefix + `' || OLD.id::text);
+			RETURN NULL;
+		END;
+		$$`,
+	`CREATE OR REPLACE TRIGGER treviewer_notify_account_deleted
+		AFTER DELETE ON u_credentials
+		FOR EACH ROW EXECUTE FUNCTION treviewer_notify_account_deleted()`,
 	`CREATE OR REPLACE FUNCTION treviewer_notify_messages() RETURNS trigger
 		LANGUAGE plpgsql AS $$
 		BEGIN
@@ -168,20 +178,14 @@ var schema = []string{
 	`CREATE OR REPLACE TRIGGER treviewer_notify_messages
 		AFTER INSERT OR UPDATE OR DELETE ON m_messages
 		FOR EACH ROW EXECUTE FUNCTION treviewer_notify_messages()`,
-	`CREATE OR REPLACE FUNCTION treviewer_notify_account_deleted() RETURNS trigger
-		LANGUAGE plpgsql AS $$
-		BEGIN
-			PERFORM pg_notify('` + realtime.Channel + `', '` + realtime.AccountDeletedPrefix + `' || OLD.id::text);
-			RETURN NULL;
-		END;
-		$$`,
-	`CREATE OR REPLACE TRIGGER treviewer_notify_account_deleted
-		AFTER DELETE ON u_credentials
-		FOR EACH ROW EXECUTE FUNCTION treviewer_notify_account_deleted()`,
 }
 
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		// DDL in concurrent startup transactions can deadlock on lock upgrades.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('treviewer.schema', 0))`); err != nil {
+			return fmt.Errorf("lock schema migration: %w", err)
+		}
 		for _, q := range schema {
 			if _, err := tx.Exec(ctx, q); err != nil {
 				return fmt.Errorf("migrate: %w", err)
