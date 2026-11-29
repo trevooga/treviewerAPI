@@ -46,6 +46,12 @@ func (m *TokenManager) Issue(uid int64) (string, error) {
 
 // Parse проверяет подпись и срок действия и возвращает id пользователя.
 func (m *TokenManager) Parse(tokenStr string) (int64, error) {
+	uid, _, err := m.ParseSession(tokenStr)
+	return uid, err
+}
+
+// ParseSession also returns the expiry so long-lived requests can enforce it.
+func (m *TokenManager) ParseSession(tokenStr string) (int64, time.Time, error) {
 	var claims jwt.RegisteredClaims
 
 	token, err := jwt.ParseWithClaims(
@@ -55,15 +61,15 @@ func (m *TokenManager) Parse(tokenStr string) (int64, error) {
 		jwt.WithValidMethods([]string{"HS256"}), // защита от подмены алгоритма
 	)
 	if err != nil || !token.Valid {
-		return 0, ErrInvalidToken
+		return 0, time.Time{}, ErrInvalidToken
 	}
 	if claims.ExpiresAt == nil { // токены без срока действия не принимаем
-		return 0, ErrInvalidToken
+		return 0, time.Time{}, ErrInvalidToken
 	}
 
 	uid, err := strconv.ParseInt(claims.Subject, 10, 64)
 	if err != nil || uid <= 0 {
-		return 0, ErrInvalidToken
+		return 0, time.Time{}, ErrInvalidToken
 	}
-	return uid, nil
+	return uid, claims.ExpiresAt.Time, nil
 }

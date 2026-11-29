@@ -19,6 +19,7 @@ import (
 	"cinema-api/internal/config"
 	"cinema-api/internal/handler"
 	"cinema-api/internal/middleware"
+	"cinema-api/internal/realtime"
 	"cinema-api/internal/repository"
 	"cinema-api/internal/router"
 	"cinema-api/internal/service"
@@ -122,6 +123,10 @@ func main() {
 	logger.Info("database migrated")
 
 	repo := repository.New(postgresClient)
+	shutdownContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	messageEvents := realtime.NewMessageEvents()
+	go messageEvents.Run(shutdownContext, postgresClient.Config().ConnConfig, logger)
 
 	userService, err := service.NewUserService(repo, cfg.Security.UsernameHashKey)
 	if err != nil {
@@ -144,6 +149,7 @@ func main() {
 		Social:   handler.NewSocialHandler(socialService, logger),
 		Profile:  handler.NewProfileHandler(profileService, logger),
 		Messages: handler.NewMessageHandler(messageService, profileService, logger),
+		Events:   handler.NewEventHandler(messageEvents, repo, logger),
 	}
 
 	// KinopoiskDev
@@ -227,14 +233,6 @@ func main() {
 
 		serverErrors <- server.ListenAndServe()
 	}()
-
-	shutdownContext, stop := signal.NotifyContext(
-		context.Background(),
-		os.Interrupt,
-		syscall.SIGTERM,
-	)
-
-	defer stop()
 
 	select {
 	case err := <-serverErrors:

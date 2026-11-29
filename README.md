@@ -78,7 +78,7 @@ Backend онлайн-кинотеатра **treviewer** на Go (Gin). API от�
 
 | Компонент  | Версия            | Зачем                                        |
 | ---------- | ----------------- | -------------------------------------------- |
-| Go         | 1.26+             | сборка и запуск без Docker                   |
+| Go         | 1.26.11+          | сборка и запуск без Docker                   |
 | PostgreSQL | 14+               | пользователи и социальные данные             |
 | Redis      | 6+                | кэш фильмов                                  |
 | Docker     | 24+ (опционально) | запуск в контейнере                          |
@@ -281,7 +281,7 @@ systemctl enable --now treviewer-deploy.timer
 ### Apache
 
 ```bash
-a2enmod proxy proxy_http headers rewrite ssl
+a2enmod proxy proxy_http headers rewrite setenvif ssl
 ```
 
 `/etc/apache2/sites-available/treviewer.conf`:
@@ -300,6 +300,9 @@ a2enmod proxy proxy_http headers rewrite ssl
 
     ProxyPreserveHost On
     ProxyTimeout 30
+    SetEnvIf Request_URI "^/api/v1/me/events$" no-gzip=1
+    ProxyPass        /api/v1/me/events http://127.0.0.1:9999/api/v1/me/events timeout=75
+    ProxyPassReverse /api/v1/me/events http://127.0.0.1:9999/api/v1/me/events
     ProxyPass        /api/   http://127.0.0.1:9999/api/
     ProxyPassReverse /api/   http://127.0.0.1:9999/api/
     ProxyPass        /health http://127.0.0.1:9999/health
@@ -329,9 +332,23 @@ server {
 
     location / { try_files $uri $uri/ /index.html; }
 
+    location = /api/v1/me/events {
+        proxy_pass http://127.0.0.1:9999;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 75s;
+        gzip off;
+    }
+
     location /api/ {
         proxy_pass http://127.0.0.1:9999;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -343,7 +360,7 @@ server {
 
 ## Формат ответов и ошибок
 
-Успешный ответ всегда обёрнут в `data`:
+Успешные JSON-ответы обёрнуты в `data`:
 
 ```json
 {
@@ -953,7 +970,19 @@ curl -X PUT $API/api/v1/me/tags/326 -b cookies.txt -H "X-Requested-With: treview
 | POST | `/api/v1/me/conversations/:id/read` | Отметить входящие прочитанными |
 | PATCH | `/api/v1/me/messages/:id` | Изменить своё сообщение (новый шифротекст) |
 | DELETE | `/api/v1/me/messages/:id` | Удалить своё сообщение у обоих |
-| GET | `/api/v1/me/messages/updates?since=` | Новые, изменённые, прочитанные и удалённые сообщения после `since` (RFC 3339) |
+| GET | `/api/v1/me/events` | Поток Server-Sent Events для текущего пользователя |
+| GET | `/api/v1/me/messages/updates?since=&after_id=` | До 200 изменений после курсора `(updated_at, id)`. Без `after_id` действует прежний фильтр `updated_at > since` |
+
+Поток `/me/events` открывается с того же origin под действующей сессией. Сразу приходит событие
+`ready`, затем `messages` после сохранения сообщения, правки, удаления или отметки о прочтении.
+Данные каждого события — `{}`. Сообщения и счётчики запрашиваются через существующий API.
+Клиент догоняет пропущенные изменения после `ready` и передаёт `updated_at` (RFC 3339 с полной
+точностью) и `id` последнего элемента для запроса следующей страницы. При нескольких изменениях
+за время одного чтения событие может быть общим.
+
+Каждый экземпляр API держит одно отдельное PostgreSQL-соединение с `LISTEN`. При его потере
+открытые потоки завершаются и браузеры подключаются снова. Поток посылает heartbeat каждые 25 секунд.
+На экземпляр API доступно до 1024 потоков и до шести на пользователя.
 
 ```json
 {
