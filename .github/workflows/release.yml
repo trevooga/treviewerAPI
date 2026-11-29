@@ -20,6 +20,7 @@ jobs:
   release:
     name: Build Docker image and publish release
     needs: test
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       IMAGE: treviewer-api
@@ -27,6 +28,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -40,6 +43,10 @@ jobs:
           tags: |
             ${{ env.IMAGE }}:latest
             ${{ env.IMAGE }}:${{ env.VERSION }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
 
       - name: Save image to .tar
         run: docker save -o "${IMAGE}-${VERSION}.tar" "${IMAGE}:latest" "${IMAGE}:${VERSION}"
@@ -53,3 +60,34 @@ jobs:
           generate_release_notes: true
           make_latest: true
           files: ${{ env.IMAGE }}-${{ env.VERSION }}.tar
+
+      - name: Publish image to Docker Hub
+        if: github.repository == 'trevooga/treviewerAPI' || vars.DOCKERHUB_IMAGE != ''
+        shell: bash
+        env:
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'trevoga/treviewer-api' }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$DOCKERHUB_IMAGE" =~ ^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9._-]*$ ]]; then
+            echo '::error::DOCKERHUB_IMAGE must be namespace/repository without a tag.'
+            exit 1
+          fi
+          if [[ -z "$DOCKERHUB_TOKEN" ]]; then
+            echo '::warning::Docker Hub publication skipped. Set the DOCKERHUB_TOKEN repository secret.'
+            exit 0
+          fi
+
+          printf '%s\n' "$DOCKERHUB_TOKEN" | docker login \
+            --username "${DOCKERHUB_USERNAME:-${DOCKERHUB_IMAGE%%/*}}" --password-stdin
+          docker tag "${IMAGE}:${VERSION}" "${DOCKERHUB_IMAGE}:${VERSION}"
+          docker push "${DOCKERHUB_IMAGE}:${VERSION}"
+
+          main_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')
+          if [[ "$main_sha" == "$GITHUB_SHA" ]]; then
+            docker tag "${IMAGE}:${VERSION}" "${DOCKERHUB_IMAGE}:latest"
+            docker push "${DOCKERHUB_IMAGE}:latest"
+          else
+            echo 'main has moved. Published the version tag only.'
+          fi

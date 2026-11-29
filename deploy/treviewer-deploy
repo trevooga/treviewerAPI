@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+config=${TREVIEWER_DEPLOY_CONFIG:-/etc/treviewer-deploy.conf}
+source "$config"
+
+state_dir="$COMPOSE_DIR/.deploy"
+active_override="$COMPOSE_DIR/docker-compose.override.yml"
+pending_override="$state_dir/pending.yml"
+failed_file="$state_dir/failed-image"
+paused_file="$state_dir/paused"
+base_compose=(docker compose --project-directory "$COMPOSE_DIR" -f "$COMPOSE_DIR/docker-compose.yml")
+
+fail() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+resolve_image() {
+  local tag=$1 digest namespace repository response status
+  [[ "$DOCKERHUB_IMAGE" =~ ^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9._-]*$ ]] ||
+    fail 'Set DOCKERHUB_IMAGE to namespace/repository in the deployment config.'
+  namespace=${DOCKERHUB_IMAGE%%/*}
+  repository=${DOCKERHUB_IMAGE#*/}
+  response=$(curl --silent --show-error --max-time 15 --write-out $'\n%{http_code}' \
+    "https://hub.docker.com/v2/namespaces/$namespace/repositories/$repository/tags/$tag") ||
+    fail "Could not reach Docker Hub for $DOCKERHUB_IMAGE:$tag."
+  status=${response##*$'\n'}
+  if [[ "$status" == 404 && "$tag" == latest ]]; then
+    return 0
+  fi
+  [[ "$status" == 200 ]] || fail "Could not resolve $DOCKERHUB_IMAGE:$tag (HTTP $status)."
+  digest=$(jq -er '.digest | select(type == "string")' <<< "${response%$'\n'*}") ||
+    fail "Could not read the digest for $DOCKERHUB_IMAGE:$tag."
+  [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || fail "Unexpected digest for $DOCKERHUB_IMAGE:$tag."
+  printf 'docker.io/%s@%s\n' "$DOCKERHUB_IMAGE" "$digest"
+}
+
+ensure_local_image() {
+  local image=$1
+  if docker image inspect "$image" >/dev/null 2>&1; then
+    return
+  fi
+  [[ "$image" == *@sha256:* ]] || fail "Local image $image is missing."
+  docker pull "$image"
+}
+
+start_and_check() {
+  local image=$1 expected_id container_id attempt
+  shift
+  expected_id=$(docker image inspect --format '{{.Id}}' "$image") || return 1
+  "$@" up -d --no-deps --no-build --pull never "$COMPOSE_SERVICE" || return 1
+  container_id=$("$@" ps --all --quiet "$COMPOSE_SERVICE") || return 1
+  [[ -n "$container_id" ]] || return 1
+
+  for ((attempt = 1; attempt <= 30; attempt++)); do
+    if [[ $(docker inspect --format '{{.State.Status}} {{.Image}}' "$container_id") == "running $expected_id" ]] &&
+      curl --noproxy '*' --fail --silent --max-time 2 "$HEALTH_URL" |
+      jq -e '.data.status == "ok"' >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+restore_active() {
+  printf 'Restoring %s\n' "$active_image"
+  ensure_local_image "$active_image"
+  start_and_check "$active_image" "${active_compose[@]}" ||
+    fail "Could not restore $active_image. Inspect the Compose logs."
+  rm -f -- "$pending_override"
+}
+
+switch_image() {
+  local image=$1
+  [[ "$image" != "$active_image" ]] || return 0
+  ensure_local_image "$image"
+  ensure_local_image "$active_image"
+
+  printf 'Deploying %s\n' "$image"
+  printf '# Previous image: %s\nservices:\n  %s:\n    image: %s\n' \
+    "$active_image" "$COMPOSE_SERVICE" "$image" > "$state_dir/candidate.yml"
+  mv -f -- "$state_dir/candidate.yml" "$pending_override"
+  if start_and_check "$image" "${base_compose[@]}" -f "$pending_override"; then
+    mv -f -- "$pending_override" "$active_override"
+    printf 'Healthy: %s\n' "$image"
+    return
+  fi
+
+  printf '%s\n' "$image" > "$failed_file"
+  restore_active
+  fail "Deployment failed for $image. Rolled back to $active_image."
+}
+
+mkdir -p -- "$state_dir"
+exec 9> "$state_dir/lock"
+flock 9
+
+# Read the override under the lock, after any concurrent deployment has finished.
+if [[ -f "$active_override" ]]; then
+  active_compose=("${base_compose[@]}" -f "$active_override")
+  previous_image=$(sed -n '1s/^# Previous image: //p' "$active_override")
+else
+  active_compose=("${base_compose[@]}")
+  previous_image=''
+fi
+
+operation=${1:-status}
+if [[ "$operation" == update && ! -f "$pending_override" && ( -z "$DOCKERHUB_IMAGE" || -f "$paused_file" ) ]]; then
+  exit 0
+fi
+
+active_image=$("${active_compose[@]}" config --images "$COMPOSE_SERVICE")
+[[ -n "$active_image" ]] || fail "No image configured for $COMPOSE_SERVICE."
+if [[ -f "$pending_override" ]]; then
+  restore_active
+fi
+
+case "$operation" in
+  update)
+    if [[ -n "$DOCKERHUB_IMAGE" && ! -f "$paused_file" ]]; then
+      image=$(resolve_image latest)
+      if [[ -n "$image" && ( ! -f "$failed_file" || "$image" != "$(< "$failed_file")" ) ]]; then
+        switch_image "$image"
+      fi
+    fi
+    ;;
+  rollback)
+    if [[ $# -gt 2 ]]; then
+      fail 'Usage: treviewer-deploy rollback [vX.Y.Z]'
+    fi
+    if [[ $# -eq 2 ]]; then
+      [[ "$2" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Specify a version tag like v1.0.3.'
+      image=$(resolve_image "$2")
+    else
+      image=$previous_image
+      [[ -n "$image" ]] || fail 'No previous image is recorded yet.'
+    fi
+    touch -- "$paused_file"
+    switch_image "$image"
+    ;;
+  pause)
+    touch -- "$paused_file"
+    ;;
+  resume)
+    rm -f -- "$paused_file" "$failed_file"
+    ;;
+  status)
+    printf 'Configured image: %s\nPrevious image: %s\nDocker Hub repository: %s\n' \
+      "$active_image" "${previous_image:-none}" "${DOCKERHUB_IMAGE:-not configured}"
+    if [[ -f "$paused_file" ]]; then
+      printf 'Automatic updates: paused\n'
+    elif [[ -n "$DOCKERHUB_IMAGE" ]]; then
+      printf 'Automatic updates: enabled\n'
+    fi
+    if [[ -f "$failed_file" ]]; then
+      printf 'Last rejected image: %s\n' "$(< "$failed_file")"
+    fi
+    "${active_compose[@]}" ps "$COMPOSE_SERVICE"
+    ;;
+  *)
+    fail 'Usage: treviewer-deploy {update|status|pause|resume|rollback [vX.Y.Z]}'
+    ;;
+esac

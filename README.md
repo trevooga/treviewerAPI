@@ -201,15 +201,79 @@ docker compose up -d --build
 docker compose logs -f api
 ```
 
-### Обновление контейнера
+## Деплой на сервер
+
+### Публикация и обновление
+
+После успешных тестов workflow `Release` собирает один образ `linux/amd64`, прикрепляет его
+как `.tar` к GitHub Release и публикует тот же образ в `trevoga/treviewer-api` с тегом
+`v1.0.N`. Тег `latest` обновляет только запуск для актуального коммита `main`.
+
+Для публикации создайте [токен Docker Hub](https://app.docker.com/settings/personal-access-tokens)
+с правами **Read & Write** и сохраните его в GitHub через [Settings → Secrets and variables → Actions](https://github.com/trevooga/treviewerAPI/settings/secrets/actions)
+как секрет репозитория `DOCKERHUB_TOKEN`. После этого запустите [Release](https://github.com/trevooga/treviewerAPI/actions/workflows/release.yml)
+вручную для `main` или сделайте следующий push в `main`. При пустом секрете workflow
+публикует GitHub Release и пишет предупреждение о пропуске публикации в Docker Hub.
+
+На сервере системный таймер проверяет `latest` раз в минуту. При изменении он скачивает
+образ по digest, пересоздаёт сервис `cinema-api` существующего Compose-проекта и проверяет
+`http://127.0.0.1:9999/health`. Успешный digest сохраняется в
+`/opt/treviewer-api/docker-compose.override.yml`, который Compose подхватывает автоматически.
+Если запуск или проверка не удались, скрипт возвращает предыдущий образ и пропускает
+отклонённый digest при следующих проверках. При замене контейнера возможна короткая пауза в работе API.
+Серверу нужен доступ к публичному Docker Hub по HTTPS. Настройки API берутся из серверного `.env`.
+
+### Управление и откат
+
+Команды выполняются на сервере с правами root.
 
 ```bash
-docker stop treviewer-api && docker rm treviewer-api
-docker load -i treviewer-api-v1.0.N.tar      # или docker build ...
-docker run -d --name treviewer-api ...       # та же команда, что выше
+treviewer-deploy status                       # выбранный образ, предыдущий образ и состояние контейнера
+systemctl list-timers treviewer-deploy.timer  # следующая проверка
+journalctl -u treviewer-deploy.service -n 50  # результат обновлений
+systemctl start treviewer-deploy.service      # проверить наличие обновления сейчас
+
+treviewer-deploy pause                        # приостановить автообновления
+treviewer-deploy rollback                     # вернуть предыдущий образ, включая исходный локальный образ
+treviewer-deploy rollback v1.0.3              # выбрать конкретный тег, если он опубликован в Docker Hub
+treviewer-deploy resume                       # возобновить автообновления и разрешить повторную попытку
 ```
 
-## Деплой на сервер
+Ручной откат приостанавливает автообновления, пока вы не выполните `resume`. После
+возобновления таймер снова применит текущий `latest`. Откат переключает образ API.
+Для изменений схемы PostgreSQL нужен совместимый релиз или отдельный план восстановления БД.
+
+Чтобы сменить репозиторий, задайте GitHub Actions variable `DOCKERHUB_IMAGE` в формате
+`namespace/repository` и укажите то же значение в `/etc/treviewer-deploy.conf` на сервере.
+Workflow берёт имя пользователя из `namespace`. Для публикации от другого пользователя
+задайте переменную `DOCKERHUB_USERNAME`. Чтобы поменять интервал, выполните
+`systemctl edit treviewer-deploy.timer` и задайте, например:
+
+```ini
+[Timer]
+OnBootSec=
+OnUnitInactiveSec=
+OnBootSec=30s
+OnUnitInactiveSec=3min
+```
+
+Затем выполните `systemctl restart treviewer-deploy.timer`.
+
+### Установка на сервере
+
+Для установки рядом с существующим `docker-compose.yml` нужны Docker Compose, `curl`,
+`jq`, `flock` и systemd. Скопируйте каталог [`deploy/`](deploy/) на сервер и выполните
+из корня скопированного проекта от root:
+
+```bash
+install -m 0755 deploy/treviewer-deploy /usr/local/sbin/treviewer-deploy
+test -e /etc/treviewer-deploy.conf || install -m 0644 deploy/treviewer-deploy.conf /etc/treviewer-deploy.conf
+install -m 0644 deploy/treviewer-deploy.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now treviewer-deploy.timer
+```
+
+В `/etc/treviewer-deploy.conf` задаются путь к Compose-проекту, имя сервиса и адрес `/health`.
 
 Рекомендуемая схема: фронтенд и API на **одном домене**, reverse proxy отдаёт статику и проксирует `/api/`
 и `/health` на контейнер. Так не нужен CORS и нет проблем с mixed content (HTTPS-страница → HTTP-API).
@@ -963,7 +1027,7 @@ go test -coverprofile=coverage.out ./... && go tool cover -html=coverage.out
 | Workflow | Когда | Что делает |
 | -------- | ----- | ---------- |
 | [`ci.yml`](.github/workflows/ci.yml) | push в любую ветку кроме `main`, pull request в `main` | `gofmt`, `go vet`, сборка, тесты с `-race` и покрытием |
-| [`release.yml`](.github/workflows/release.yml) | push в `main`, ручной запуск | прогоняет `ci.yml`, отправляет покрытие в Qlty, собирает Docker-образ, сохраняет его в `treviewer-api-v1.0.N.tar` и публикует GitHub Release с тегом `v1.0.N` |
+| [`release.yml`](.github/workflows/release.yml) | push в `main`, ручной запуск для `main` | прогоняет `ci.yml`, публикует GitHub Release с `.tar` и отправляет образ в Docker Hub для [автоматического деплоя](#деплой-на-сервер) |
 
 Если тесты падают, релиз не создаётся.
 
