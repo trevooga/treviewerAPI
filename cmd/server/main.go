@@ -39,6 +39,9 @@ func main() {
 	)
 
 	logger.Info("starting cinema API")
+	if !cfg.Security.CookieSecure {
+		logger.Warn("session cookies can be sent over HTTP", "cookie_secure", cfg.Security.CookieSecure)
+	}
 
 	httpClient := &http.Client{
 		Timeout: 10 * time.Second,

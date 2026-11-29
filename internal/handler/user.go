@@ -122,6 +122,7 @@ func (h *UserHandler) Register(c *gin.Context) {
 //
 // POST /api/v1/auth/login
 func (h *UserHandler) Login(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	requestID := middleware.GetRequestID(c)
 
 	var req struct {

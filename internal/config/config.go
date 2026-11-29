@@ -48,7 +48,7 @@ type SecurityConfig struct {
 	UsernameHashKey   string
 	JWTSecret         string
 	JWTTTL            time.Duration
-	// CookieSecure ставит флаг Secure на куку сессии. Выключайте только для локальной разработки по HTTP.
+	// CookieSecure задаёт флаг Secure в зависимости от протокола, по которому браузер открывает сайт.
 	CookieSecure bool
 }
 
