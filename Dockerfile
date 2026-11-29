@@ -1,5 +1,5 @@
 # Этап сборки
-FROM golang:1.26-alpine AS builder
+FROM golang:1.26.11-alpine AS builder
 
 WORKDIR /app
 
@@ -14,7 +14,8 @@ FROM alpine:3.22
 
 WORKDIR /app
 
-RUN apk add --no-cache ca-certificates
+RUN apk upgrade --no-cache libcrypto3 libssl3 zlib \
+    && apk add --no-cache ca-certificates
 
 COPY --from=builder /app/cinema-api .
 

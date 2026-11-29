@@ -3,6 +3,7 @@ package middleware
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -11,7 +12,8 @@ import (
 )
 
 const (
-	userIDKey = "user_id"
+	userIDKey        = "user_id"
+	sessionExpiryKey = "session_expiry"
 
 	// SessionCookie — HttpOnly-кука с JWT. JavaScript страницы её не видит.
 	SessionCookie = "treviewer_session"
@@ -27,13 +29,14 @@ const (
 // или из куки treviewer_session. Достать id можно через GetUserID.
 func RequireAuth(tokens *auth.TokenManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		uid, ok := authenticate(c, tokens)
+		uid, expiry, ok := authenticate(c, tokens)
 		if !ok {
 			abortUnauthorized(c)
 			return
 		}
 
 		c.Set(userIDKey, uid)
+		c.Set(sessionExpiryKey, expiry)
 		c.Next()
 	}
 }
@@ -41,29 +44,33 @@ func RequireAuth(tokens *auth.TokenManager) gin.HandlerFunc {
 // OptionalAuth определяет пользователя, если сессия есть, но пускает и гостей.
 func OptionalAuth(tokens *auth.TokenManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if uid, ok := authenticate(c, tokens); ok {
+		if uid, _, ok := authenticate(c, tokens); ok {
 			c.Set(userIDKey, uid)
 		}
 		c.Next()
 	}
 }
 
-func authenticate(c *gin.Context, tokens *auth.TokenManager) (int64, bool) {
+func authenticate(c *gin.Context, tokens *auth.TokenManager) (int64, time.Time, bool) {
 	if token, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer "); ok && token != "" {
-		uid, err := tokens.Parse(token)
-		return uid, err == nil
+		uid, expiry, err := tokens.ParseSession(token)
+		return uid, expiry, err == nil
 	}
 
 	token, err := c.Cookie(SessionCookie)
 	if err != nil || token == "" {
-		return 0, false
+		return 0, time.Time{}, false
 	}
 	if !isSafeMethod(c.Request.Method) && c.GetHeader(CSRFHeader) != CSRFValue {
-		return 0, false
+		return 0, time.Time{}, false
 	}
 
-	uid, err := tokens.Parse(token)
-	return uid, err == nil
+	uid, expiry, err := tokens.ParseSession(token)
+	return uid, expiry, err == nil
+}
+
+func GetSessionExpiry(c *gin.Context) time.Time {
+	return c.GetTime(sessionExpiryKey)
 }
 
 func isSafeMethod(method string) bool {

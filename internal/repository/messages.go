@@ -31,15 +31,28 @@ type Conversation struct {
 
 const messageColumns = `id, sender, recipient, ciphertext, iv, created_at, edited_at, read_at, deleted, updated_at`
 
-const qAddMessage = `INSERT INTO m_messages (sender, recipient, ciphertext, iv)
-	VALUES ($1, $2, $3, $4) RETURNING ` + messageColumns
+const qAddMessage = `INSERT INTO m_messages (sender, recipient, ciphertext, iv, created_at, updated_at)
+	VALUES ($1, $2, $3, $4, statement_timestamp(), $5) RETURNING ` + messageColumns
 
-const qEditMessage = `UPDATE m_messages SET ciphertext = $1, iv = $2, edited_at = now(), updated_at = clock_timestamp()
+const qEditMessage = `UPDATE m_messages SET ciphertext = $1, iv = $2, edited_at = statement_timestamp(), updated_at = $5
 	WHERE id = $3 AND sender = $4 AND NOT deleted RETURNING ` + messageColumns
 
 // Удалённое сообщение остаётся «надгробием» без шифротекста, чтобы собеседник узнал об удалении.
-const qDeleteMessage = `UPDATE m_messages SET ciphertext = '', iv = '', deleted = true, updated_at = clock_timestamp()
+const qDeleteMessage = `UPDATE m_messages SET ciphertext = '', iv = '', deleted = true, updated_at = $3
 	WHERE id = $1 AND sender = $2 AND NOT deleted`
+
+const qMessageRecipient = `SELECT recipient FROM m_messages WHERE id = $1 AND sender = $2 AND NOT deleted`
+
+const qLockMessageParticipants = `SELECT id FROM u_credentials
+	WHERE id IN ($1, $2) ORDER BY id FOR NO KEY UPDATE`
+
+const qNextMessageUpdate = `SELECT GREATEST(
+	clock_timestamp(),
+	(SELECT updated_at FROM m_messages WHERE sender = $1 ORDER BY updated_at DESC LIMIT 1),
+	(SELECT updated_at FROM m_messages WHERE recipient = $1 ORDER BY updated_at DESC LIMIT 1),
+	(SELECT updated_at FROM m_messages WHERE sender = $2 ORDER BY updated_at DESC LIMIT 1),
+	(SELECT updated_at FROM m_messages WHERE recipient = $2 ORDER BY updated_at DESC LIMIT 1)
+) + interval '1 microsecond'`
 
 const qHasConversation = `SELECT EXISTS (SELECT 1 FROM m_messages
 	WHERE (sender = $1 AND recipient = $2) OR (sender = $2 AND recipient = $1))`
@@ -51,13 +64,22 @@ const qListMessages = `SELECT ` + messageColumns + ` FROM m_messages
 	ORDER BY id DESC
 	LIMIT $4`
 
-const qMarkRead = `UPDATE m_messages SET read_at = now(), updated_at = clock_timestamp()
+const qMarkRead = `UPDATE m_messages SET read_at = statement_timestamp(), updated_at = $3
 	WHERE recipient = $1 AND sender = $2 AND read_at IS NULL AND NOT deleted`
+
+const qHasUnread = `SELECT EXISTS (SELECT 1 FROM m_messages
+	WHERE recipient = $1 AND sender = $2 AND read_at IS NULL AND NOT deleted)`
 
 const qMessageUpdates = `SELECT ` + messageColumns + ` FROM m_messages
 	WHERE (sender = $1 OR recipient = $1) AND updated_at > $2
-	ORDER BY updated_at
+	ORDER BY updated_at, id
 	LIMIT $3`
+
+const qMessageUpdatesAfter = `SELECT ` + messageColumns + ` FROM m_messages
+	WHERE (sender = $1 OR recipient = $1) AND updated_at >= $2
+	  AND (updated_at, id) > ($2::timestamptz, $3::bigint)
+	ORDER BY updated_at, id
+	LIMIT $4`
 
 const qLastMessages = `SELECT DISTINCT ON (peer) peer, ` + messageColumns + `
 	FROM (
@@ -71,11 +93,12 @@ const qUnreadCounts = `SELECT sender, count(*) FROM m_messages
 	GROUP BY sender`
 
 func (r *Repo) AddMessage(ctx context.Context, sender, recipient int64, ciphertext, iv string) (Message, error) {
-	rows, err := r.pool.Query(ctx, qAddMessage, sender, recipient, ciphertext, iv)
-	if err != nil {
-		return Message{}, fmt.Errorf("add message: %w", mapErr(err))
-	}
-	m, err := pgx.CollectExactlyOneRow(rows, pgx.RowToStructByName[Message])
+	var m Message
+	err := r.writeMessage(ctx, sender, recipient, 0, func(tx pgx.Tx, updatedAt time.Time) error {
+		var err error
+		m, err = oneMessage(ctx, tx, qAddMessage, sender, recipient, ciphertext, iv, updatedAt)
+		return err
+	})
 	if err != nil {
 		return Message{}, fmt.Errorf("add message: %w", mapErr(err))
 	}
@@ -84,11 +107,12 @@ func (r *Repo) AddMessage(ctx context.Context, sender, recipient int64, cipherte
 
 // EditMessage меняет только своё неудалённое сообщение.
 func (r *Repo) EditMessage(ctx context.Context, id, sender int64, ciphertext, iv string) (Message, error) {
-	rows, err := r.pool.Query(ctx, qEditMessage, ciphertext, iv, id, sender)
-	if err != nil {
-		return Message{}, fmt.Errorf("edit message: %w", err)
-	}
-	m, err := pgx.CollectExactlyOneRow(rows, pgx.RowToStructByName[Message])
+	var m Message
+	err := r.writeMessage(ctx, sender, 0, id, func(tx pgx.Tx, updatedAt time.Time) error {
+		var err error
+		m, err = oneMessage(ctx, tx, qEditMessage, ciphertext, iv, id, sender, updatedAt)
+		return err
+	})
 	if err != nil {
 		return Message{}, fmt.Errorf("edit message: %w", mapErr(err))
 	}
@@ -96,7 +120,45 @@ func (r *Repo) EditMessage(ctx context.Context, id, sender int64, ciphertext, iv
 }
 
 func (r *Repo) DeleteMessage(ctx context.Context, id, sender int64) error {
-	return r.execOne(ctx, "delete message", qDeleteMessage, id, sender)
+	err := r.writeMessage(ctx, sender, 0, id, func(tx pgx.Tx, updatedAt time.Time) error {
+		tag, err := tx.Exec(ctx, qDeleteMessage, id, sender, updatedAt)
+		if err == nil && tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("delete message: %w", mapErr(err))
+	}
+	return nil
+}
+
+func oneMessage(ctx context.Context, tx pgx.Tx, query string, args ...any) (Message, error) {
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return Message{}, err
+	}
+	return pgx.CollectExactlyOneRow(rows, pgx.RowToStructByName[Message])
+}
+
+// Lock both participants before touching messages. Changes for a shared user
+// commit in cursor order, even if separate API instances write them concurrently.
+func (r *Repo) writeMessage(ctx context.Context, uid, peer, id int64, mutate func(pgx.Tx, time.Time) error) error {
+	return pgx.BeginTxFunc(ctx, r.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if id != 0 {
+			if err := tx.QueryRow(ctx, qMessageRecipient, id, uid).Scan(&peer); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, qLockMessageParticipants, uid, peer); err != nil {
+			return err
+		}
+		var updatedAt time.Time
+		if err := tx.QueryRow(ctx, qNextMessageUpdate, uid, peer).Scan(&updatedAt); err != nil {
+			return err
+		}
+		return mutate(tx, updatedAt)
+	})
 }
 
 func (r *Repo) HasConversation(ctx context.Context, a, b int64) (bool, error) {
@@ -113,15 +175,31 @@ func (r *Repo) ListMessages(ctx context.Context, uid, peer, before int64, limit 
 }
 
 func (r *Repo) MarkRead(ctx context.Context, uid, peer int64) error {
-	if _, err := r.pool.Exec(ctx, qMarkRead, uid, peer); err != nil {
+	// An empty dialog need not lock the peer's user row.
+	var unread bool
+	if err := r.pool.QueryRow(ctx, qHasUnread, uid, peer).Scan(&unread); err != nil {
+		return fmt.Errorf("check unread messages: %w", err)
+	}
+	if !unread {
+		return nil
+	}
+
+	err := r.writeMessage(ctx, uid, peer, 0, func(tx pgx.Tx, updatedAt time.Time) error {
+		_, err := tx.Exec(ctx, qMarkRead, uid, peer, updatedAt)
+		return err
+	})
+	if err != nil {
 		return fmt.Errorf("mark read: %w", err)
 	}
 	return nil
 }
 
 // MessageUpdates — новые, изменённые, прочитанные и удалённые сообщения после since.
-func (r *Repo) MessageUpdates(ctx context.Context, uid int64, since time.Time, limit int) ([]Message, error) {
-	return list(ctx, r, "message updates", pgx.RowToStructByName[Message], qMessageUpdates, uid, since, limit)
+func (r *Repo) MessageUpdates(ctx context.Context, uid int64, since time.Time, afterID int64, limit int) ([]Message, error) {
+	if afterID == 0 {
+		return list(ctx, r, "message updates", pgx.RowToStructByName[Message], qMessageUpdates, uid, since, limit)
+	}
+	return list(ctx, r, "message updates", pgx.RowToStructByName[Message], qMessageUpdatesAfter, uid, since, afterID, limit)
 }
 
 func (r *Repo) ListConversations(ctx context.Context, uid int64) ([]Conversation, error) {

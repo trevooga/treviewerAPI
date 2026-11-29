@@ -15,6 +15,7 @@ type UserHandlers struct {
 	Social   *handler.SocialHandler
 	Profile  *handler.ProfileHandler
 	Messages *handler.MessageHandler
+	Events   *handler.EventHandler
 }
 
 // RegisterUserRoutes добавляет маршруты пользователей и соцфункций в группу /api/v1.
@@ -109,6 +110,7 @@ func RegisterUserRoutes(
 		me.DELETE("/tags/:artid", h.Profile.DeleteTag)
 
 		me.GET("/conversations", h.Messages.Conversations)
+		me.GET("/events", h.Events.Stream)
 		me.GET("/conversations/:id/messages", h.Messages.ListMessages)
 		me.POST("/conversations/:id/messages", h.Messages.Send)
 		me.POST("/conversations/:id/read", h.Messages.MarkRead)

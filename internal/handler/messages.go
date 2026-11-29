@@ -224,10 +224,9 @@ func (h *MessageHandler) Delete(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-// Updates — изменения в сообщениях после since (RFC 3339). Клиент опрашивает его
-// раз в несколько секунд и передаёт updated_at последнего полученного события.
+// Updates returns changes in (updated_at, id) order for reconciliation.
 //
-// GET /api/v1/me/messages/updates?since=2026-10-26T12:00:00.123456Z
+// GET /api/v1/me/messages/updates?since=2026-10-26T12:00:00.123456Z&after_id=42
 func (h *MessageHandler) Updates(c *gin.Context) {
 	uid, ok := currentUID(c)
 	if !ok {
@@ -235,8 +234,9 @@ func (h *MessageHandler) Updates(c *gin.Context) {
 	}
 
 	since := time.Unix(0, 0)
-	if raw := c.Query("since"); raw != "" {
-		parsed, err := time.Parse(time.RFC3339Nano, raw)
+	rawSince := c.Query("since")
+	if rawSince != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, rawSince)
 		if err != nil {
 			response.ErrorResponseJSON(c, http.StatusBadRequest, "INVALID_INPUT", "since must be RFC 3339 time", middleware.GetRequestID(c))
 			return
@@ -244,7 +244,17 @@ func (h *MessageHandler) Updates(c *gin.Context) {
 		since = parsed
 	}
 
-	msgs, err := h.messages.Updates(c.Request.Context(), uid, since)
+	var afterID int64
+	if raw, present := c.GetQuery("after_id"); present {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 || rawSince == "" {
+			response.ErrorResponseJSON(c, http.StatusBadRequest, "INVALID_INPUT", "after_id requires since and a positive message id", middleware.GetRequestID(c))
+			return
+		}
+		afterID = id
+	}
+
+	msgs, err := h.messages.Updates(c.Request.Context(), uid, since, afterID)
 	if err != nil {
 		handleServiceError(c, h.logger, err)
 		return

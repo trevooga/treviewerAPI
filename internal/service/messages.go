@@ -113,7 +113,7 @@ func (s *MessageService) Edit(ctx context.Context, uid, id int64, ciphertext, iv
 	return s.repo.EditMessage(ctx, id, uid, ciphertext, iv)
 }
 
-// Delete стирает шифротекст своего сообщения; у собеседника оно пропадёт при следующем опросе.
+// Delete стирает шифротекст своего сообщения для обоих собеседников.
 func (s *MessageService) Delete(ctx context.Context, uid, id int64) error {
 	if err := validateIDs(uid, id); err != nil {
 		return err
@@ -142,12 +142,12 @@ func (s *MessageService) MarkRead(ctx context.Context, uid, peer int64) error {
 	return s.repo.MarkRead(ctx, uid, peer)
 }
 
-// Updates — изменения после since; клиент передаёт updated_at последнего полученного события.
-func (s *MessageService) Updates(ctx context.Context, uid int64, since time.Time) ([]repository.Message, error) {
+// Updates returns changes after the timestamp cursor and optional message ID.
+func (s *MessageService) Updates(ctx context.Context, uid int64, since time.Time, afterID int64) ([]repository.Message, error) {
 	if err := validateIDs(uid); err != nil {
 		return nil, err
 	}
-	return s.repo.MessageUpdates(ctx, uid, since, updatesLimit)
+	return s.repo.MessageUpdates(ctx, uid, since, afterID, updatesLimit)
 }
 
 // Conversations — диалоги, свежие сверху.
