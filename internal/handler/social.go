@@ -33,6 +33,11 @@ type markResponse struct {
 	Mark  int16 `json:"mark"`
 }
 
+type friendResponse struct {
+	userResponse
+	AvatarURL string `json:"avatar_url"`
+}
+
 type commentResponse struct {
 	ID         int64     `json:"id"`
 	UserID     int64     `json:"user_id"`
@@ -88,7 +93,14 @@ func (h *SocialHandler) ListFriends(c *gin.Context) {
 		return
 	}
 
-	response.JSON(c, http.StatusOK, toUserResponses(friends), middleware.GetRequestID(c))
+	out := make([]friendResponse, 0, len(friends))
+	for _, friend := range friends {
+		out = append(out, friendResponse{
+			userResponse: toUserResponse(friend.User),
+			AvatarURL:    mediaURL(friend.ID, "avatar", friend.AvatarAt),
+		})
+	}
+	response.JSON(c, http.StatusOK, out, middleware.GetRequestID(c))
 }
 
 // AddFriend добавляет пользователя в друзья.
