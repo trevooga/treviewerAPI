@@ -71,6 +71,14 @@ func toUserResponse(u repository.User) userResponse {
 	}
 }
 
+func toUserResponses(users []repository.User) []userResponse {
+	out := make([]userResponse, 0, len(users)) // пустой список отдаётся как [], а не null
+	for _, u := range users {
+		out = append(out, toUserResponse(u))
+	}
+	return out
+}
+
 // Register создаёт пользователя.
 //
 // POST /api/v1/auth/register

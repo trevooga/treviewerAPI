@@ -35,7 +35,7 @@ func (s *SocialService) RemoveFriend(ctx context.Context, from, to int64) error 
 	return s.repo.RemoveFriend(ctx, from, to)
 }
 
-func (s *SocialService) ListFriends(ctx context.Context, uid int64, limit, offset int) ([]repository.Friend, error) {
+func (s *SocialService) ListFriends(ctx context.Context, uid int64, limit, offset int) ([]repository.User, error) {
 	if err := validateIDs(uid); err != nil {
 		return nil, err
 	}

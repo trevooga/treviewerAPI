@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -47,11 +46,6 @@ type User struct {
 	ProfilePic  string `db:"profile_pic"`
 }
 
-type Friend struct {
-	User
-	AvatarAt *time.Time `db:"avatar_at"`
-}
-
 type Mark struct {
 	ArtID int64 `db:"artid"`
 	Score int16 `db:"score"`
@@ -85,10 +79,9 @@ const qAddFriend = `INSERT INTO u_friends (uid_from, uid_to) VALUES ($1, $2)`
 
 const qRemoveFriend = `DELETE FROM u_friends WHERE uid_from = $1 AND uid_to = $2`
 
-const qListFriends = `SELECT c.id, c.display_name, c.profile_pic, m.updated_at AS avatar_at
+const qListFriends = `SELECT c.id, c.display_name, c.profile_pic
 	FROM u_friends f
 	JOIN u_credentials c ON c.id = f.uid_to
-	LEFT JOIN u_media m ON m.uid = c.id AND m.kind = 'avatar'
 	WHERE f.uid_from = $1
 	ORDER BY f.id DESC
 	LIMIT $2 OFFSET $3`
@@ -227,8 +220,8 @@ func (r *Repo) RemoveFriend(ctx context.Context, from, to int64) error {
 	return r.execOne(ctx, "remove friend", qRemoveFriend, from, to)
 }
 
-func (r *Repo) ListFriends(ctx context.Context, uid int64, limit, offset int) ([]Friend, error) {
-	return list(ctx, r, "list friends", pgx.RowToStructByName[Friend], qListFriends, uid, limit, offset)
+func (r *Repo) ListFriends(ctx context.Context, uid int64, limit, offset int) ([]User, error) {
+	return list(ctx, r, "list friends", pgx.RowToStructByName[User], qListFriends, uid, limit, offset)
 }
 
 // ---------- Favorites ----------
