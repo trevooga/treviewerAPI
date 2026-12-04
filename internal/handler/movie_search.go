@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -26,6 +28,59 @@ const (
 	// клиент нашего API не должен получать огромные ответы.
 	maxSearchLimit = 50
 )
+
+// Значения подборок фильмов по жанрам.
+const (
+	// collectionMinYear — нижняя граница года выпуска.
+	//
+	// Совсем старые фильмы в подборки не попадают.
+	collectionMinYear = 1990
+
+	// collectionLimit — размер подборки.
+	//
+	// По требованиям в каждом жанре должно быть 100 фильмов.
+	collectionLimit = 100
+
+	// collectionPageSize — сколько фильмов запрашиваем у provider за раз.
+	//
+	// Используем максимум, разрешённый нашим API, чтобы собрать
+	// подборку за минимальное число запросов к Kinopoisk.
+	collectionPageSize = maxSearchLimit
+)
+
+// collectionGenreNames — жанры, доступные в подборках.
+//
+// Порядок совпадает с порядком в фильтрах каталога.
+// Список используется и для валидации, и для отображения
+// кнопок жанров на фронтенде.
+var collectionGenreNames = []string{
+	"аниме",
+	"биография",
+	"боевик",
+	"вестерн",
+	"военный",
+	"детектив",
+	"детский",
+	"документальный",
+	"драма",
+	"история",
+	"комедия",
+	"концерт",
+	"короткометражка",
+	"криминал",
+	"мелодрама",
+	"музыка",
+	"мультфильм",
+	"мюзикл",
+	"приключения",
+	"реальное ТВ",
+	"семейный",
+	"спорт",
+	"триллер",
+	"ужасы",
+	"фантастика",
+	"фэнтези",
+}
 
 // SearchMovies выполняет поиск фильмов.
 //
@@ -386,6 +441,241 @@ func (h *MovieHandler) SearchMovies(c *gin.Context) {
 		result,
 		requestID,
 	)
+}
+
+// MovieCollections возвращает подборки фильмов по жанрам.
+//
+// GET /api/v1/movies/collections
+//
+// Без параметров возвращает список доступных жанров:
+//
+//	{"data":[{"name":"аниме"},{"name":"биография"}, ...]}
+//
+// С указанием жанра возвращает подборку фильмов этого жанра:
+//
+//	/api/v1/movies/collections?genre=драма
+//
+// Жанр также может приходить как параметр пути:
+//
+//	/api/v1/movies/collections/драма
+//
+// Подборка содержит до 100 фильмов, отсортированных по рейтингу
+// Кинопоиска по убыванию, начиная с 1990 года выпуска.
+//
+// Важно: фильмы начинают загружаться только после того, как
+// пользователь перешёл в конкретный жанр. Список жанров provider
+// не запрашивает.
+func (h *MovieHandler) MovieCollections(c *gin.Context) {
+	requestID := middleware.GetRequestID(c)
+
+	genre := strings.TrimSpace(
+		c.Param("genre"),
+	)
+
+	if genre == "" {
+		genre = strings.TrimSpace(
+			c.Query("genre"),
+		)
+	}
+
+	// -------------------------------------------------------------------------
+	// Список жанров.
+	// -------------------------------------------------------------------------
+
+	if genre == "" {
+		response.JSON(
+			c,
+			http.StatusOK,
+			movieCollectionGenreList(),
+			requestID,
+		)
+		return
+	}
+
+	// -------------------------------------------------------------------------
+	// Валидация жанра.
+	// -------------------------------------------------------------------------
+
+	if !isCollectionGenre(genre) {
+		response.ErrorResponseJSON(
+			c,
+			http.StatusBadRequest,
+			"INVALID_GENRE",
+			"Unsupported collection genre",
+			requestID,
+		)
+		return
+	}
+
+	// -------------------------------------------------------------------------
+	// Подборка фильмов.
+	// -------------------------------------------------------------------------
+
+	result, err := h.collectionMovies(
+		c.Request.Context(),
+		genre,
+	)
+
+	if err != nil {
+		handleMovieSearchError(
+			c,
+			err,
+			requestID,
+		)
+		return
+	}
+
+	response.JSON(
+		c,
+		http.StatusOK,
+		result,
+		requestID,
+	)
+}
+
+// movieCollectionGenre — жанр, доступный в подборках.
+type movieCollectionGenre struct {
+	Name string `json:"name"`
+}
+
+// movieCollectionGenreList возвращает список жанров
+// в порядке, заданном в collectionGenreNames.
+func movieCollectionGenreList() []movieCollectionGenre {
+	genres := make(
+		[]movieCollectionGenre,
+		0,
+		len(collectionGenreNames),
+	)
+
+	for _, name := range collectionGenreNames {
+		genres = append(
+			genres,
+			movieCollectionGenre{
+				Name: name,
+			},
+		)
+	}
+
+	return genres
+}
+
+// isCollectionGenre проверяет, что жанр поддерживается
+// в подборках.
+func isCollectionGenre(genre string) bool {
+	for _, supported := range collectionGenreNames {
+		if supported == genre {
+			return true
+		}
+	}
+
+	return false
+}
+
+// collectionMovies собирает подборку фильмов заданного жанра.
+//
+// Алгоритм:
+//
+//  1. Запрашиваем provider постранично (collectionPageSize за раз).
+//  2. Указываем жанр, год выпуска от collectionMinYear и сортировку
+//     по рейтингу Кинопоиска по убыванию.
+//  3. Собираем уникальные фильмы, сохраняя порядок provider.
+//  4. Останавливаемся, когда набрали collectionLimit фильмов
+//     или provider закончил результаты.
+func (h *MovieHandler) collectionMovies(
+	ctx context.Context,
+	genre string,
+) (*model.MovieSearchResult, error) {
+
+	sortField, sortType, err := parseMovieSort(
+		model.MovieSortRatingDesc,
+	)
+
+	if err != nil {
+		// Для известной константы невозможно.
+		return nil, err
+	}
+
+	movies := make(
+		[]model.Movie,
+		0,
+		collectionLimit,
+	)
+
+	seen := make(
+		map[int64]struct{},
+		collectionLimit,
+	)
+
+	// Верхняя граница диапазона года — текущий год.
+	//
+	// KinopoiskDev принимает диапазон "1990-2026".
+	// Одиночный "1990" означал бы точное совпадение года,
+	// а не "от 1990", поэтому передаём явный диапазон.
+	yearTo := time.Now().Year()
+
+	for page := 1; page <= collectionLimit; page++ {
+		result, err := h.service.SearchMovies(
+			ctx,
+			model.MovieSearchRequest{
+				Genres: []string{genre},
+
+				YearFrom: collectionMinYear,
+				YearTo:   yearTo,
+
+				SortField: sortField,
+				SortType:  sortType,
+
+				Page:  page,
+				Limit: collectionPageSize,
+			},
+		)
+
+		if err != nil {
+			return nil, err
+		}
+
+		if result == nil {
+			return nil, errors.New(
+				"movie service returned nil search result",
+			)
+		}
+
+		for _, movie := range result.Docs {
+			if _, ok := seen[movie.ID]; ok {
+				continue
+			}
+
+			seen[movie.ID] = struct{}{}
+
+			movies = append(movies, movie)
+
+			if len(movies) >= collectionLimit {
+				break
+			}
+		}
+
+		if len(movies) >= collectionLimit {
+			break
+		}
+
+		// Provider вернул меньше, чем просили, — результаты закончились.
+		if len(result.Docs) < collectionPageSize {
+			break
+		}
+
+		// Provider сообщил количество страниц — не ходим дальше последней.
+		if result.TotalPages > 0 && page >= result.TotalPages {
+			break
+		}
+	}
+
+	return &model.MovieSearchResult{
+		Docs:       movies,
+		Total:      len(movies),
+		Page:       1,
+		Limit:      collectionLimit,
+		TotalPages: 1,
+	}, nil
 }
 
 // parsePositiveInt преобразует query parameter

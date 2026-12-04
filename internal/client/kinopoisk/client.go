@@ -3,13 +3,33 @@ package kinopoisk
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"cinema-api/internal/model"
+)
+
+// Параметры подборок фильмов по жанрам.
+const (
+	// collectionMinYear — нижняя граница года выпуска.
+	//
+	// Совсем старые фильмы в подборки не попадают.
+	collectionMinYear = 1990
+
+	// collectionDefaultPageSize — размер страницы по умолчанию,
+	// если в запросе подборки не задан limit.
+	collectionDefaultPageSize = 50
+)
+
+// ErrInvalidCollectionGenre возвращается, если запрошенный жанр
+// отсутствует в списке поддерживаемых жанров подборок.
+var ErrInvalidCollectionGenre = errors.New(
+	"invalid collection genre",
 )
 
 // Client — HTTP-клиент для работы с KinopoiskDev.
@@ -202,6 +222,18 @@ func (c *Client) SearchMovies(
 	ctx context.Context,
 	request model.MovieSearchRequest,
 ) (*model.MovieSearchResult, error) {
+
+	// Режим подборки задаётся отдельным полем CollectionGenre.
+	// В нём используются только фиксированные параметры подборки,
+	// поэтому обычный поиск и каталог остаются без изменений.
+	if request.CollectionGenre != "" {
+		collectionRequest, err := normalizeCollectionRequest(request)
+		if err != nil {
+			return nil, err
+		}
+
+		request = collectionRequest
+	}
 
 	params := url.Values{}
 
@@ -438,6 +470,67 @@ func (c *Client) SearchMovies(
 	}
 
 	return result, nil
+}
+
+// normalizeCollectionRequest приводит запрос подборки к параметрам,
+// которые ожидает KinopoiskDev:
+//
+//   - ровно один жанр;
+//   - год выпуска от 1990 до текущего года включительно;
+//   - сортировка по рейтингу Кинопоиска по убыванию.
+//
+// Остальные поля обычного поиска игнорируются, чтобы подборка
+// не зависела от случайно переданных фильтров.
+func normalizeCollectionRequest(
+	request model.MovieSearchRequest,
+) (model.MovieSearchRequest, error) {
+
+	genre := strings.TrimSpace(request.CollectionGenre)
+
+	if !isCollectionGenre(genre) {
+		return request, fmt.Errorf(
+			"%w: %q",
+			ErrInvalidCollectionGenre,
+			genre,
+		)
+	}
+
+	if request.Page < 1 {
+		request.Page = 1
+	}
+
+	if request.Limit < 1 {
+		request.Limit = collectionDefaultPageSize
+	}
+
+	request.Query = ""
+	request.Genres = []string{genre}
+	request.Countries = nil
+	request.Type = ""
+
+	request.RatingFrom = 0
+	request.RatingTo = 0
+
+	request.YearFrom = collectionMinYear
+	request.YearTo = time.Now().Year()
+
+	request.SortField = "rating.kp"
+	request.SortType = -1
+
+	request.CollectionGenre = genre
+
+	return request, nil
+}
+
+// isCollectionGenre проверяет, что жанр поддерживается в подборках.
+func isCollectionGenre(genre string) bool {
+	for _, supported := range model.MovieCollectionGenres {
+		if supported.Name == genre {
+			return true
+		}
+	}
+
+	return false
 }
 
 // -----------------------------------------------------------------------------
