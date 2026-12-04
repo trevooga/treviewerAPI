@@ -322,7 +322,7 @@ func TestCollectionMoviesDeduplicates(t *testing.T) {
 			switch request.Page {
 			case 1:
 				return &model.MovieSearchResult{
-					Docs: searchTestMovieIDs(1, collectionPageSize),
+					Docs:       searchTestMovieIDs(1, collectionPageSize),
 					Total:      collectionPageSize,
 					Page:       1,
 					Limit:      collectionPageSize,
