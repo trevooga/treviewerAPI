@@ -64,6 +64,25 @@ func Setup(
 			movieHandler.SearchMovies,
 		)
 
+		// Подборки фильмов по жанрам.
+		//
+		// GET /api/v1/movies/collections
+		// GET /api/v1/movies/collections?genre=драма
+		// GET /api/v1/movies/collections/драма
+		//
+		// Основной контракт фронтенда — query-параметр genre.
+		// Маршрут должен быть зарегистрирован до динамических
+		// маршрутов /:id, иначе запрос попадёт в GetMovie.
+		movies.GET(
+			"/collections",
+			movieHandler.MovieCollections,
+		)
+
+		movies.GET(
+			"/collections/:genre",
+			movieHandler.MovieCollections,
+		)
+
 		// Получение URL видеоплеера.
 		//
 		// GET /api/v1/movies/:id/player

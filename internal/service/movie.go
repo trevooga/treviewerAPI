@@ -4,11 +4,34 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	"golang.org/x/sync/singleflight"
 
 	"cinema-api/internal/cache"
 	"cinema-api/internal/model"
+)
+
+// Параметры подборок фильмов по жанрам.
+const (
+	// collectionMinYear — нижняя граница года выпуска.
+	//
+	// Совсем старые фильмы в подборки не попадают.
+	collectionMinYear = 1990
+
+	// collectionLimit — размер подборки.
+	//
+	// По требованиям в каждом жанре должно быть 100 фильмов.
+	collectionLimit = 100
+
+	// collectionPageSize — сколько фильмов запрашиваем у provider за раз.
+	collectionPageSize = 50
+)
+
+// ErrInvalidCollectionGenre возвращается, если запрошенный жанр
+// отсутствует в списке поддерживаемых жанров подборок.
+var ErrInvalidCollectionGenre = errors.New(
+	"invalid collection genre",
 )
 
 // MovieProvider отвечает за получение фильмов
@@ -259,6 +282,18 @@ func (s *MovieService) SearchMovies(
 	request model.MovieSearchRequest,
 ) (*model.MovieSearchResult, error) {
 
+	// Если задан жанр подборки, запрос выполняется в специальном
+	// режиме: фиксированный жанр, год от 1990 и сортировка по
+	// рейтингу Кинопоиска по убыванию.
+	//
+	// Обычный поиск и каталог при этом не меняются.
+	if request.CollectionGenre != "" {
+		return s.collectionMovies(
+			ctx,
+			request.CollectionGenre,
+		)
+	}
+
 	s.logger.Debug(
 		"searching movies",
 		"query", request.Query,
@@ -304,6 +339,173 @@ func (s *MovieService) SearchMovies(
 	)
 
 	return result, nil
+}
+
+// GetMovieCollection возвращает подборку фильмов заданного жанра.
+//
+// Это удобная обёртка над SearchMovies в режиме подборок.
+// Жанр валидируется до обращения к provider.
+func (s *MovieService) GetMovieCollection(
+	ctx context.Context,
+	genre string,
+) (*model.MovieSearchResult, error) {
+
+	return s.SearchMovies(
+		ctx,
+		model.MovieSearchRequest{
+			CollectionGenre: genre,
+		},
+	)
+}
+
+// collectionMovies собирает подборку фильмов заданного жанра.
+//
+// Алгоритм:
+//
+//  1. Проверяем, что жанр поддерживается.
+//  2. Запрашиваем provider постранично.
+//  3. Указываем один жанр, год выпуска от collectionMinYear
+//     и сортировку по рейтингу Кинопоиска по убыванию.
+//  4. Сохраняем порядок provider и убираем дубликаты.
+//  5. Останавливаемся, когда набрали collectionLimit фильмов
+//     или provider закончил результаты.
+func (s *MovieService) collectionMovies(
+	ctx context.Context,
+	genre string,
+) (*model.MovieSearchResult, error) {
+
+	if !isCollectionGenre(genre) {
+		return nil, ErrInvalidCollectionGenre
+	}
+
+	movies := make(
+		[]model.Movie,
+		0,
+		collectionLimit,
+	)
+
+	seen := make(
+		map[int64]struct{},
+		collectionLimit,
+	)
+
+	// Верхняя граница диапазона года — текущий год.
+	//
+	// KinopoiskDev принимает диапазон "1990-2026".
+	// Одиночный "1990" означал бы точное совпадение года,
+	// а не "от 1990", поэтому передаём явный диапазон.
+	yearTo := time.Now().Year()
+
+	for page := 1; page <= collectionLimit; page++ {
+		request := model.MovieSearchRequest{
+			Genres: []string{genre},
+
+			YearFrom: collectionMinYear,
+			YearTo:   yearTo,
+
+			SortField: "rating.kp",
+			SortType:  -1,
+
+			Page:  page,
+			Limit: collectionPageSize,
+		}
+
+		s.logger.Debug(
+			"fetching movie collection page",
+			"genre", genre,
+			"page", page,
+			"limit", collectionPageSize,
+		)
+
+		result, err := s.provider.SearchMovies(
+			ctx,
+			request,
+		)
+
+		if err != nil {
+			s.logger.Error(
+				"failed to fetch movie collection",
+				"genre", genre,
+				"page", page,
+				"error", err,
+			)
+			return nil, err
+		}
+
+		if result == nil {
+			s.logger.Error(
+				"movie provider returned nil collection result",
+				"genre", genre,
+				"page", page,
+			)
+			return nil, errors.New(
+				"movie provider returned nil search result",
+			)
+		}
+
+		for _, movie := range result.Docs {
+			if _, ok := seen[movie.ID]; ok {
+				continue
+			}
+
+			seen[movie.ID] = struct{}{}
+
+			movies = append(movies, movie)
+
+			if len(movies) >= collectionLimit {
+				break
+			}
+		}
+
+		if len(movies) >= collectionLimit {
+			break
+		}
+
+		// Пустая страница означает, что результаты закончились.
+		if len(result.Docs) == 0 {
+			break
+		}
+
+		// Provider сообщил количество страниц — не ходим дальше последней.
+		if result.TotalPages > 0 {
+			if page >= result.TotalPages {
+				break
+			}
+
+			continue
+		}
+
+		// Provider сообщил общее количество результатов — прекращаем,
+		// когда все они уже собраны.
+		if result.Total > 0 && len(movies) >= result.Total {
+			break
+		}
+
+		// Provider вернул меньше, чем просили, и не сообщил о других
+		// страницах — результаты закончились.
+		if len(result.Docs) < collectionPageSize {
+			break
+		}
+	}
+
+	return &model.MovieSearchResult{
+		Docs:       movies,
+		Total:      len(movies),
+		Page:       1,
+		Limit:      collectionLimit,
+		TotalPages: 1,
+	}, nil
+}
+
+// isCollectionGenre проверяет, что жанр поддерживается в подборках.
+func isCollectionGenre(genre string) bool {
+	for _, supported := range model.MovieCollectionGenres {
+		if supported.Name == genre {
+			return true
+		}
+	}
+
+	return false
 }
 
 // movieCacheKey возвращает ключ singleflight.
