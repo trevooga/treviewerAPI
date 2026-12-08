@@ -51,6 +51,19 @@ type MovieProvider interface {
 	) (*model.MovieSearchResult, error)
 }
 
+// posterPaletteProvider — необязательная возможность provider'а строить
+// палитру из постера, который уже пришёл в domain-модели фильма.
+//
+// Благодаря отдельному интерфейсу существующие реализации MovieProvider
+// остаются совместимыми: если provider не умеет строить палитру, фильм
+// возвращается без неё и старые клиенты ничего не теряют.
+type posterPaletteProvider interface {
+	PosterPaletteForPoster(
+		ctx context.Context,
+		poster *model.Poster,
+	) (model.MoviePalette, error)
+}
+
 // MovieService содержит бизнес-логику работы с фильмами.
 //
 // Service находится между HTTP handler и внешними
@@ -139,7 +152,11 @@ func (s *MovieService) GetMovie(
 				"movie_id", id,
 			)
 
-			return movie, nil
+			// Валидную палитру отдаём как есть, legacy-фильм без
+			// палитры остаётся без неё, а повреждённые цвета
+			// заменяются нейтральной копией без повторной обработки
+			// постера и без изменения объекта из cache.
+			return s.normalizeCachedMovie(movie), nil
 		}
 	}
 
@@ -188,7 +205,7 @@ func (s *MovieService) GetMovie(
 						"movie_id", id,
 					)
 
-					return movie, nil
+					return s.normalizeCachedMovie(movie), nil
 				}
 			}
 
@@ -215,6 +232,17 @@ func (s *MovieService) GetMovie(
 					"movie provider returned nil movie",
 				)
 			}
+
+			// -------------------------------------------------
+			// PALETTE ENRICHMENT
+			// -------------------------------------------------
+			//
+			// Строим палитру из постера, который provider уже
+			// вернул в фильме: отдельного запроса за постером по
+			// произвольному URL нет. Обогащение выполняется до
+			// cache.Set, поэтому палитра сохраняется вместе с
+			// фильмом и на cache hit повторно не вычисляется.
+			movie = s.enrichMoviePalette(ctx, movie)
 
 			// -------------------------------------------------
 			// CACHE SET
@@ -520,4 +548,86 @@ func isCollectionGenre(genre string) bool {
 // для singleflight.
 func movieCacheKey(id int64) string {
 	return "movie:" + string(rune(id))
+}
+
+// normalizeCachedMovie готовит фильм, полученный из cache, к возврату
+// клиенту.
+//
+// Валидная палитра и legacy-фильм без палитры возвращаются без изменений.
+// Повреждённые цвета не должны попадать в JSON, поэтому вместо них
+// подставляется нейтральная палитра. При этом исходный объект из cache не
+// мутируется: возвращается копия, чтобы параллельные читатели не увидели
+// подмену, а повторная обработка постера не выполняется.
+func (s *MovieService) normalizeCachedMovie(
+	movie *model.Movie,
+) *model.Movie {
+
+	if movie == nil || movie.Palette == nil {
+		return movie
+	}
+
+	if err := movie.Palette.Validate(); err != nil {
+		s.logger.Warn(
+			"omitting malformed movie palette from cache",
+			"movie_id", movie.ID,
+			"error", err,
+		)
+
+		clone := *movie
+
+		neutral := model.NeutralMoviePalette()
+		clone.Palette = &neutral
+
+		return &clone
+	}
+
+	return movie
+}
+
+// enrichMoviePalette добавляет к фильму палитру, вычисленную из уже
+// полученного постера.
+//
+// Если provider не поддерживает построение палитры, фильм возвращается без
+// изменений. При ошибке или невалидном результате используется нейтральная
+// палитра, поэтому сбой палитры никогда не ломает получение фильма.
+func (s *MovieService) enrichMoviePalette(
+	ctx context.Context,
+	movie *model.Movie,
+) *model.Movie {
+
+	if movie == nil {
+		return movie
+	}
+
+	paletteProvider, ok := s.provider.(posterPaletteProvider)
+	if !ok {
+		return movie
+	}
+
+	palette, err := paletteProvider.PosterPaletteForPoster(
+		ctx,
+		movie.Poster,
+	)
+
+	if err != nil {
+		s.logger.Warn(
+			"failed to build movie palette from poster",
+			"movie_id", movie.ID,
+			"error", err,
+		)
+
+		palette = model.NeutralMoviePalette()
+	} else if err := palette.Validate(); err != nil {
+		s.logger.Error(
+			"provider returned invalid movie palette",
+			"movie_id", movie.ID,
+			"error", err,
+		)
+
+		palette = model.NeutralMoviePalette()
+	}
+
+	movie.Palette = &palette
+
+	return movie
 }
