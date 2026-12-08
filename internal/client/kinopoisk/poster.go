@@ -137,8 +137,8 @@ func (c *Client) PosterPalette(
 	// Transport и Timeout остаются прежними, поэтому действует
 	// существующая политика таймаутов и ограничений транспорта.
 	httpClient := &http.Client{
-		Transport:     c.httpClient.Transport,
-		Timeout:       c.httpClient.Timeout,
+		Transport: c.httpClient.Transport,
+		Timeout:   c.httpClient.Timeout,
 		CheckRedirect: trustedPosterRedirect(
 			c.httpClient.CheckRedirect,
 		),

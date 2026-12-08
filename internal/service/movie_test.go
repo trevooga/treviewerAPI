@@ -543,9 +543,9 @@ func TestMovieServiceGetMovieCacheHitDoesNoPaletteWork(t *testing.T) {
 
 		t.Run(tc.name, func(t *testing.T) {
 			expectedMovie := &model.Movie{
-				ID:     550,
-				Name:   "Бойцовский клуб",
-				Poster: testMoviePoster(),
+				ID:      550,
+				Name:    "Бойцовский клуб",
+				Poster:  testMoviePoster(),
 				Palette: tc.palette,
 			}
 
@@ -686,9 +686,9 @@ func TestMovieServiceGetMovieDoubleCheckCacheHitDoesNoPaletteWork(
 
 		t.Run(tc.name, func(t *testing.T) {
 			expectedMovie := &model.Movie{
-				ID:     550,
-				Name:   "Бойцовский клуб",
-				Poster: testMoviePoster(),
+				ID:      550,
+				Name:    "Бойцовский клуб",
+				Poster:  testMoviePoster(),
 				Palette: tc.palette,
 			}
 
