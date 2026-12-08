@@ -21,8 +21,9 @@ import (
 )
 
 type mockMovieProvider struct {
-	getMovieFunc    func(context.Context, int64) (*model.Movie, error)
-	searchMovieFunc func(context.Context, model.MovieSearchRequest) (*model.MovieSearchResult, error)
+	getMovieFunc      func(context.Context, int64) (*model.Movie, error)
+	searchMovieFunc   func(context.Context, model.MovieSearchRequest) (*model.MovieSearchResult, error)
+	posterPaletteFunc func(context.Context, *model.Poster) (model.MoviePalette, error)
 }
 
 func (m *mockMovieProvider) GetMovie(
@@ -37,6 +38,20 @@ func (m *mockMovieProvider) SearchMovies(
 	request model.MovieSearchRequest,
 ) (*model.MovieSearchResult, error) {
 	return m.searchMovieFunc(ctx, request)
+}
+
+// PosterPaletteForPoster реализует необязательный provider-интерфейс
+// обогащения палитрой. MovieService получает постер из уже загруженного
+// фильма и не должен ходить за ним повторно.
+func (m *mockMovieProvider) PosterPaletteForPoster(
+	ctx context.Context,
+	poster *model.Poster,
+) (model.MoviePalette, error) {
+	if m.posterPaletteFunc == nil {
+		return model.NeutralMoviePalette(), nil
+	}
+
+	return m.posterPaletteFunc(ctx, poster)
 }
 
 type mockMovieCache struct {
@@ -324,6 +339,1122 @@ func TestMovieServiceGetMovieCacheMissAndSet(
 			"expected cached movie ID %d, got %d",
 			expectedMovie.ID,
 			cachedMovie.ID,
+		)
+	}
+}
+
+// testMoviePoster возвращает доверенный provider-постер, который
+// MovieService должен передать в палитровый provider без сетевых запросов
+// в этих unit-тестах.
+func testMoviePoster() *model.Poster {
+	return &model.Poster{
+		URL:        "https://avatars.mds.yandex.net/get-kinopoisk-image/550/poster.jpg",
+		PreviewURL: "https://avatars.mds.yandex.net/get-kinopoisk-image/550/preview.jpg",
+	}
+}
+
+// testMoviePalette — заведомо валидная цветовая палитра, отличная от
+// нейтрального fallback, чтобы тесты могли отличить её от подмены.
+func testMoviePalette() model.MoviePalette {
+	return model.MoviePalette{
+		Background: "#12202a",
+		Surface:    "#1d3040",
+		Accent:     "#e6b422",
+		Text:       "#f4f6fa",
+	}
+}
+
+func assertMoviePaletteEqual(
+	t *testing.T,
+	want model.MoviePalette,
+	got model.MoviePalette,
+) {
+	t.Helper()
+
+	if got != want {
+		t.Fatalf(
+			"palette mismatch:\nwant: %+v\ngot:  %+v",
+			want,
+			got,
+		)
+	}
+
+	if err := got.Validate(); err != nil {
+		t.Fatalf("palette should be valid: %v", err)
+	}
+}
+
+// waitForTestSignal не заменяет синхронизацию сном, а ограничивает ожидание,
+// чтобы отсутствие ожидаемого вызова падало ошибкой, а не зависало.
+func waitForTestSignal(
+	t *testing.T,
+	signal <-chan struct{},
+	what string,
+) {
+	t.Helper()
+
+	select {
+	case <-signal:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// TestMovieServiceGetMovieEnrichesPaletteBeforeCacheSet фиксирует порядок:
+// палитра появляется на movie до вызова cache.Set, поэтому в Redis попадает
+// уже обогащённый фильм.
+func TestMovieServiceGetMovieEnrichesPaletteBeforeCacheSet(t *testing.T) {
+	poster := testMoviePoster()
+	expectedPalette := testMoviePalette()
+
+	expectedMovie := &model.Movie{
+		ID:     550,
+		Name:   "Бойцовский клуб",
+		Poster: poster,
+	}
+
+	var (
+		mu     sync.Mutex
+		events []string
+	)
+
+	record := func(event string) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		events = append(events, event)
+	}
+
+	var cachedMovie *model.Movie
+
+	provider := &mockMovieProvider{
+		getMovieFunc: func(
+			ctx context.Context,
+			id int64,
+		) (*model.Movie, error) {
+			return expectedMovie, nil
+		},
+
+		posterPaletteFunc: func(
+			ctx context.Context,
+			gotPoster *model.Poster,
+		) (model.MoviePalette, error) {
+			if gotPoster != poster {
+				t.Errorf(
+					"expected provider poster %p, got %p",
+					poster,
+					gotPoster,
+				)
+			}
+
+			record("palette")
+
+			return expectedPalette, nil
+		},
+	}
+
+	cacheMock := &mockMovieCache{
+		getFunc: func(
+			ctx context.Context,
+			id int64,
+		) (*model.Movie, bool, error) {
+			return nil, false, nil
+		},
+
+		setFunc: func(
+			ctx context.Context,
+			movie *model.Movie,
+		) error {
+			record("cache-set")
+			cachedMovie = movie
+
+			return nil
+		},
+	}
+
+	service := NewMovieService(
+		provider,
+		cacheMock,
+		slog.Default(),
+	)
+
+	movie, err := service.GetMovie(
+		context.Background(),
+		550,
+	)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if movie == nil {
+		t.Fatal("expected movie, got nil")
+	}
+
+	if movie.Palette == nil {
+		t.Fatal("expected movie palette, got nil")
+	}
+
+	assertMoviePaletteEqual(t, expectedPalette, *movie.Palette)
+
+	if cachedMovie == nil {
+		t.Fatal("expected movie to be cached")
+	}
+
+	if cachedMovie.Palette == nil {
+		t.Fatal("expected cached movie palette, got nil")
+	}
+
+	assertMoviePaletteEqual(t, expectedPalette, *cachedMovie.Palette)
+
+	if !reflect.DeepEqual(
+		events,
+		[]string{"palette", "cache-set"},
+	) {
+		t.Fatalf(
+			"expected palette enrichment before cache set, events: %v",
+			events,
+		)
+	}
+}
+
+// TestMovieServiceGetMovieCacheHitDoesNoPaletteWork гарантирует, что и
+// обогащённый, и legacy-фильм из cache возвращаются без provider-запроса и
+// без повторного разбора постера.
+func TestMovieServiceGetMovieCacheHitDoesNoPaletteWork(t *testing.T) {
+	validPalette := testMoviePalette()
+
+	cases := []struct {
+		name    string
+		palette *model.MoviePalette
+	}{
+		{
+			name:    "valid cached palette",
+			palette: &validPalette,
+		},
+		{
+			name:    "legacy cached movie without palette",
+			palette: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+
+		t.Run(tc.name, func(t *testing.T) {
+			expectedMovie := &model.Movie{
+				ID:      550,
+				Name:    "Бойцовский клуб",
+				Poster:  testMoviePoster(),
+				Palette: tc.palette,
+			}
+
+			var (
+				providerCalls atomic.Int32
+				paletteCalls  atomic.Int32
+				setCalls      atomic.Int32
+			)
+
+			provider := &mockMovieProvider{
+				getMovieFunc: func(
+					ctx context.Context,
+					id int64,
+				) (*model.Movie, error) {
+					providerCalls.Add(1)
+
+					return nil, errors.New(
+						"provider must not be called on cache hit",
+					)
+				},
+
+				posterPaletteFunc: func(
+					ctx context.Context,
+					poster *model.Poster,
+				) (model.MoviePalette, error) {
+					paletteCalls.Add(1)
+
+					return model.NeutralMoviePalette(), errors.New(
+						"poster palette must not be computed on cache hit",
+					)
+				},
+			}
+
+			cacheMock := &mockMovieCache{
+				getFunc: func(
+					ctx context.Context,
+					id int64,
+				) (*model.Movie, bool, error) {
+					return expectedMovie, true, nil
+				},
+
+				setFunc: func(
+					ctx context.Context,
+					movie *model.Movie,
+				) error {
+					setCalls.Add(1)
+
+					return nil
+				},
+			}
+
+			service := NewMovieService(
+				provider,
+				cacheMock,
+				slog.Default(),
+			)
+
+			movie, err := service.GetMovie(
+				context.Background(),
+				550,
+			)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if movie == nil {
+				t.Fatal("expected movie, got nil")
+			}
+
+			if got := providerCalls.Load(); got != 0 {
+				t.Fatalf(
+					"expected no provider calls, got %d",
+					got,
+				)
+			}
+
+			if got := paletteCalls.Load(); got != 0 {
+				t.Fatalf(
+					"expected no palette calls, got %d",
+					got,
+				)
+			}
+
+			if got := setCalls.Load(); got != 0 {
+				t.Fatalf(
+					"expected no cache set on hit, got %d",
+					got,
+				)
+			}
+
+			if tc.palette == nil {
+				if movie.Palette != nil {
+					t.Fatalf(
+						"expected legacy movie without palette, got %+v",
+						movie.Palette,
+					)
+				}
+			} else {
+				if movie.Palette == nil {
+					t.Fatal("expected cached palette, got nil")
+				}
+
+				assertMoviePaletteEqual(
+					t,
+					*tc.palette,
+					*movie.Palette,
+				)
+			}
+		})
+	}
+}
+
+// TestMovieServiceGetMovieDoubleCheckCacheHitDoesNoPaletteWork проверяет
+// второй cache lookup внутри singleflight: если фильм уже появился в Redis,
+// повторных provider/palette вызовов быть не должно.
+func TestMovieServiceGetMovieDoubleCheckCacheHitDoesNoPaletteWork(
+	t *testing.T,
+) {
+	validPalette := testMoviePalette()
+
+	cases := []struct {
+		name    string
+		palette *model.MoviePalette
+	}{
+		{
+			name:    "valid cached palette",
+			palette: &validPalette,
+		},
+		{
+			name:    "legacy cached movie without palette",
+			palette: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+
+		t.Run(tc.name, func(t *testing.T) {
+			expectedMovie := &model.Movie{
+				ID:      550,
+				Name:    "Бойцовский клуб",
+				Poster:  testMoviePoster(),
+				Palette: tc.palette,
+			}
+
+			var (
+				cacheGets     atomic.Int32
+				providerCalls atomic.Int32
+				paletteCalls  atomic.Int32
+			)
+
+			provider := &mockMovieProvider{
+				getMovieFunc: func(
+					ctx context.Context,
+					id int64,
+				) (*model.Movie, error) {
+					providerCalls.Add(1)
+
+					return nil, errors.New(
+						"provider must not be called after double-check hit",
+					)
+				},
+
+				posterPaletteFunc: func(
+					ctx context.Context,
+					poster *model.Poster,
+				) (model.MoviePalette, error) {
+					paletteCalls.Add(1)
+
+					return model.NeutralMoviePalette(), errors.New(
+						"poster palette must not be computed after double-check hit",
+					)
+				},
+			}
+
+			cacheMock := &mockMovieCache{
+				getFunc: func(
+					ctx context.Context,
+					id int64,
+				) (*model.Movie, bool, error) {
+					if cacheGets.Add(1) == 1 {
+						return nil, false, nil
+					}
+
+					return expectedMovie, true, nil
+				},
+			}
+
+			service := NewMovieService(
+				provider,
+				cacheMock,
+				slog.Default(),
+			)
+
+			movie, err := service.GetMovie(
+				context.Background(),
+				550,
+			)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if movie == nil {
+				t.Fatal("expected movie, got nil")
+			}
+
+			if got := providerCalls.Load(); got != 0 {
+				t.Fatalf(
+					"expected no provider calls, got %d",
+					got,
+				)
+			}
+
+			if got := paletteCalls.Load(); got != 0 {
+				t.Fatalf(
+					"expected no palette calls, got %d",
+					got,
+				)
+			}
+
+			if tc.palette == nil {
+				if movie.Palette != nil {
+					t.Fatalf(
+						"expected legacy movie without palette, got %+v",
+						movie.Palette,
+					)
+				}
+			} else {
+				if movie.Palette == nil {
+					t.Fatal("expected cached palette, got nil")
+				}
+
+				assertMoviePaletteEqual(
+					t,
+					*tc.palette,
+					*movie.Palette,
+				)
+			}
+		})
+	}
+}
+
+// TestMovieServiceGetMovieMalformedCachedPaletteUsesNeutralFallback
+// обеспечивает безопасное поведение при повреждённой палитре в Redis:
+// невалидные цвета не отдаются дальше, но и повторный provider-запрос не
+// выполняется.
+func TestMovieServiceGetMovieMalformedCachedPaletteUsesNeutralFallback(
+	t *testing.T,
+) {
+	malformed := model.MoviePalette{
+		Background: "#0e1116",
+		Surface:    "#1a2028",
+		Accent:     "gold",
+		Text:       "#f4f6fa",
+	}
+
+	if err := malformed.Validate(); err == nil {
+		t.Fatal("test fixture must be invalid")
+	}
+
+	expectedMovie := &model.Movie{
+		ID:      550,
+		Name:    "Бойцовский клуб",
+		Poster:  testMoviePoster(),
+		Palette: &malformed,
+	}
+
+	var (
+		providerCalls atomic.Int32
+		paletteCalls  atomic.Int32
+	)
+
+	provider := &mockMovieProvider{
+		getMovieFunc: func(
+			ctx context.Context,
+			id int64,
+		) (*model.Movie, error) {
+			providerCalls.Add(1)
+
+			return nil, errors.New(
+				"provider must not be called for malformed cache hit",
+			)
+		},
+
+		posterPaletteFunc: func(
+			ctx context.Context,
+			poster *model.Poster,
+		) (model.MoviePalette, error) {
+			paletteCalls.Add(1)
+
+			return model.NeutralMoviePalette(), errors.New(
+				"poster palette must not be computed for malformed cache hit",
+			)
+		},
+	}
+
+	cacheMock := &mockMovieCache{
+		getFunc: func(
+			ctx context.Context,
+			id int64,
+		) (*model.Movie, bool, error) {
+			return expectedMovie, true, nil
+		},
+	}
+
+	service := NewMovieService(
+		provider,
+		cacheMock,
+		slog.Default(),
+	)
+
+	movie, err := service.GetMovie(
+		context.Background(),
+		550,
+	)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if movie == nil {
+		t.Fatal("expected movie, got nil")
+	}
+
+	if movie.Palette == nil {
+		t.Fatal("expected safe fallback palette, got nil")
+	}
+
+	assertMoviePaletteEqual(
+		t,
+		model.NeutralMoviePalette(),
+		*movie.Palette,
+	)
+
+	if got := providerCalls.Load(); got != 0 {
+		t.Fatalf(
+			"expected no provider calls, got %d",
+			got,
+		)
+	}
+
+	if got := paletteCalls.Load(); got != 0 {
+		t.Fatalf(
+			"expected no palette calls, got %d",
+			got,
+		)
+	}
+}
+
+// TestMovieServiceGetMovieCacheReadErrorKeepsMovie проверяет, что ошибка
+// Redis Get не мешает получить фильм и обогатить его палитрой.
+func TestMovieServiceGetMovieCacheReadErrorKeepsMovie(t *testing.T) {
+	cacheErr := errors.New("redis get failed")
+	expectedPalette := testMoviePalette()
+
+	expectedMovie := &model.Movie{
+		ID:     550,
+		Name:   "Бойцовский клуб",
+		Poster: testMoviePoster(),
+	}
+
+	var cachedMovie *model.Movie
+
+	provider := &mockMovieProvider{
+		getMovieFunc: func(
+			ctx context.Context,
+			id int64,
+		) (*model.Movie, error) {
+			return expectedMovie, nil
+		},
+
+		posterPaletteFunc: func(
+			ctx context.Context,
+			poster *model.Poster,
+		) (model.MoviePalette, error) {
+			return expectedPalette, nil
+		},
+	}
+
+	cacheMock := &mockMovieCache{
+		getFunc: func(
+			ctx context.Context,
+			id int64,
+		) (*model.Movie, bool, error) {
+			return nil, false, cacheErr
+		},
+
+		setFunc: func(
+			ctx context.Context,
+			movie *model.Movie,
+		) error {
+			cachedMovie = movie
+
+			return nil
+		},
+	}
+
+	service := NewMovieService(
+		provider,
+		cacheMock,
+		slog.Default(),
+	)
+
+	movie, err := service.GetMovie(
+		context.Background(),
+		550,
+	)
+
+	if err != nil {
+		t.Fatalf(
+			"cache read error must not fail movie lookup: %v",
+			err,
+		)
+	}
+
+	if movie == nil {
+		t.Fatal("expected movie, got nil")
+	}
+
+	if movie.Palette == nil {
+		t.Fatal("expected movie palette, got nil")
+	}
+
+	assertMoviePaletteEqual(t, expectedPalette, *movie.Palette)
+
+	if cachedMovie == nil {
+		t.Fatal("expected movie to be cached")
+	}
+
+	if cachedMovie.Palette == nil {
+		t.Fatal("expected cached movie palette, got nil")
+	}
+
+	assertMoviePaletteEqual(
+		t,
+		expectedPalette,
+		*cachedMovie.Palette,
+	)
+}
+
+// TestMovieServiceGetMovieCacheWriteErrorKeepsMovie проверяет, что ошибка
+// Redis Set не превращает успешный ответ provider в ошибку API.
+func TestMovieServiceGetMovieCacheWriteErrorKeepsMovie(t *testing.T) {
+	cacheErr := errors.New("redis set failed")
+	expectedPalette := testMoviePalette()
+
+	expectedMovie := &model.Movie{
+		ID:     550,
+		Name:   "Бойцовский клуб",
+		Poster: testMoviePoster(),
+	}
+
+	var cachedMovie *model.Movie
+
+	provider := &mockMovieProvider{
+		getMovieFunc: func(
+			ctx context.Context,
+			id int64,
+		) (*model.Movie, error) {
+			return expectedMovie, nil
+		},
+
+		posterPaletteFunc: func(
+			ctx context.Context,
+			poster *model.Poster,
+		) (model.MoviePalette, error) {
+			return expectedPalette, nil
+		},
+	}
+
+	cacheMock := &mockMovieCache{
+		getFunc: func(
+			ctx context.Context,
+			id int64,
+		) (*model.Movie, bool, error) {
+			return nil, false, nil
+		},
+
+		setFunc: func(
+			ctx context.Context,
+			movie *model.Movie,
+		) error {
+			cachedMovie = movie
+
+			return cacheErr
+		},
+	}
+
+	service := NewMovieService(
+		provider,
+		cacheMock,
+		slog.Default(),
+	)
+
+	movie, err := service.GetMovie(
+		context.Background(),
+		550,
+	)
+
+	if err != nil {
+		t.Fatalf(
+			"cache write error must not fail movie lookup: %v",
+			err,
+		)
+	}
+
+	if movie == nil {
+		t.Fatal("expected movie, got nil")
+	}
+
+	if movie.Palette == nil {
+		t.Fatal("expected movie palette, got nil")
+	}
+
+	assertMoviePaletteEqual(t, expectedPalette, *movie.Palette)
+
+	if cachedMovie == nil {
+		t.Fatal("expected provider movie to reach cache.Set")
+	}
+
+	if cachedMovie.Palette == nil {
+		t.Fatal("expected palette before cache write, got nil")
+	}
+
+	assertMoviePaletteEqual(
+		t,
+		expectedPalette,
+		*cachedMovie.Palette,
+	)
+}
+
+// TestMovieServiceGetMoviePaletteFallback проверяет нейтральную палитру для
+// отсутствующего/непригодного постера и невалидного результата provider.
+func TestMovieServiceGetMoviePaletteFallback(t *testing.T) {
+	invalidPalette := model.MoviePalette{
+		Background: "#0e1116",
+		Surface:    "#1a2028",
+		Accent:     "gold",
+		Text:       "#f4f6fa",
+	}
+
+	cases := []struct {
+		name        string
+		movie       *model.Movie
+		paletteFunc func(context.Context, *model.Poster) (model.MoviePalette, error)
+	}{
+		{
+			name: "missing poster",
+			movie: &model.Movie{
+				ID:   550,
+				Name: "Бойцовский клуб",
+			},
+			paletteFunc: func(
+				ctx context.Context,
+				poster *model.Poster,
+			) (model.MoviePalette, error) {
+				return model.MoviePalette{
+					Background: "#ff0000",
+					Surface:    "#00ff00",
+					Accent:     "#0000ff",
+					Text:       "#ffffff",
+				}, errors.New("poster is absent")
+			},
+		},
+		{
+			name: "unusable poster",
+			movie: &model.Movie{
+				ID:     550,
+				Name:   "Бойцовский клуб",
+				Poster: testMoviePoster(),
+			},
+			paletteFunc: func(
+				ctx context.Context,
+				poster *model.Poster,
+			) (model.MoviePalette, error) {
+				return model.NeutralMoviePalette(), errors.New(
+					"poster cannot be decoded",
+				)
+			},
+		},
+		{
+			name: "invalid generated palette",
+			movie: &model.Movie{
+				ID:     550,
+				Name:   "Бойцовский клуб",
+				Poster: testMoviePoster(),
+			},
+			paletteFunc: func(
+				ctx context.Context,
+				poster *model.Poster,
+			) (model.MoviePalette, error) {
+				return invalidPalette, nil
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+
+		t.Run(tc.name, func(t *testing.T) {
+			var cachedMovie *model.Movie
+
+			provider := &mockMovieProvider{
+				getMovieFunc: func(
+					ctx context.Context,
+					id int64,
+				) (*model.Movie, error) {
+					return tc.movie, nil
+				},
+
+				posterPaletteFunc: tc.paletteFunc,
+			}
+
+			cacheMock := &mockMovieCache{
+				getFunc: func(
+					ctx context.Context,
+					id int64,
+				) (*model.Movie, bool, error) {
+					return nil, false, nil
+				},
+
+				setFunc: func(
+					ctx context.Context,
+					movie *model.Movie,
+				) error {
+					cachedMovie = movie
+
+					return nil
+				},
+			}
+
+			service := NewMovieService(
+				provider,
+				cacheMock,
+				slog.Default(),
+			)
+
+			movie, err := service.GetMovie(
+				context.Background(),
+				550,
+			)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if movie == nil {
+				t.Fatal("expected movie, got nil")
+			}
+
+			if movie.Palette == nil {
+				t.Fatal("expected neutral fallback palette, got nil")
+			}
+
+			assertMoviePaletteEqual(
+				t,
+				model.NeutralMoviePalette(),
+				*movie.Palette,
+			)
+
+			if cachedMovie == nil {
+				t.Fatal("expected movie to be cached")
+			}
+
+			if cachedMovie.Palette == nil {
+				t.Fatal("expected cached fallback palette, got nil")
+			}
+
+			assertMoviePaletteEqual(
+				t,
+				model.NeutralMoviePalette(),
+				*cachedMovie.Palette,
+			)
+		})
+	}
+}
+
+// TestMovieServiceGetMovieSingleflightSharesPaletteEnrichment показывает, что
+// одновременные cache miss на один ID объединяются в один вызов provider и в
+// одну обработку палитры. Синхронизация идёт через каналы, без time.Sleep.
+func TestMovieServiceGetMovieSingleflightSharesPaletteEnrichment(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const requests = 20
+
+	poster := testMoviePoster()
+	expectedPalette := testMoviePalette()
+
+	expectedMovie := &model.Movie{
+		ID:     550,
+		Name:   "Бойцовский клуб",
+		Poster: poster,
+	}
+
+	var (
+		providerCalls atomic.Int32
+		paletteCalls  atomic.Int32
+	)
+
+	providerEntered := make(chan struct{})
+	releaseProvider := make(chan struct{})
+
+	paletteEntered := make(chan struct{})
+	releasePalette := make(chan struct{})
+
+	var providerOnce sync.Once
+	var paletteOnce sync.Once
+
+	initialGets := atomic.Int32{}
+	allInitialGets := make(chan struct{})
+
+	initialGetsReturned := atomic.Int32{}
+	allInitialGetsReturned := make(chan struct{})
+
+	var allInitialGetsOnce sync.Once
+	var allInitialGetsReturnedOnce sync.Once
+
+	provider := &mockMovieProvider{
+		getMovieFunc: func(
+			ctx context.Context,
+			id int64,
+		) (*model.Movie, error) {
+			providerCalls.Add(1)
+
+			providerOnce.Do(func() {
+				close(providerEntered)
+			})
+
+			<-releaseProvider
+
+			return expectedMovie, nil
+		},
+
+		posterPaletteFunc: func(
+			ctx context.Context,
+			gotPoster *model.Poster,
+		) (model.MoviePalette, error) {
+			paletteCalls.Add(1)
+
+			if gotPoster != poster {
+				t.Errorf(
+					"expected provider poster %p, got %p",
+					poster,
+					gotPoster,
+				)
+			}
+
+			paletteOnce.Do(func() {
+				close(paletteEntered)
+			})
+
+			<-releasePalette
+
+			return expectedPalette, nil
+		},
+	}
+
+	cacheMock := &mockMovieCache{
+		getFunc: func(
+			ctx context.Context,
+			id int64,
+		) (*model.Movie, bool, error) {
+			// Первые requests обращений — начальные cache lookup.
+			// Барьер гарантирует, что все goroutine уже внутри
+			// MovieService, прежде чем singleflight-лидер пойдёт
+			// в provider.
+			n := initialGets.Add(1)
+
+			if n <= requests {
+				if n == requests {
+					allInitialGetsOnce.Do(func() {
+						close(allInitialGets)
+					})
+				}
+
+				<-allInitialGets
+
+				if initialGetsReturned.Add(1) == requests {
+					allInitialGetsReturnedOnce.Do(func() {
+						close(allInitialGetsReturned)
+					})
+				}
+			}
+
+			return nil, false, nil
+		},
+
+		setFunc: func(
+			ctx context.Context,
+			movie *model.Movie,
+		) error {
+			return nil
+		},
+	}
+
+	service := NewMovieService(
+		provider,
+		cacheMock,
+		slog.New(
+			slog.NewTextHandler(
+				io.Discard,
+				nil,
+			),
+		),
+	)
+
+	results := make([]*model.Movie, requests)
+	errs := make([]error, requests)
+
+	ready := make(chan struct{}, requests)
+	start := make(chan struct{})
+
+	var wg sync.WaitGroup
+
+	wg.Add(requests)
+
+	for i := 0; i < requests; i++ {
+		i := i
+
+		go func() {
+			defer wg.Done()
+
+			ready <- struct{}{}
+
+			<-start
+
+			results[i], errs[i] = service.GetMovie(
+				context.Background(),
+				550,
+			)
+		}()
+	}
+
+	for i := 0; i < requests; i++ {
+		<-ready
+	}
+
+	close(start)
+
+	waitForTestSignal(t, providerEntered, "provider call")
+
+	// Отпускаем provider только после того, как все начальные
+	// cache lookup уже вернулись в MovieService.
+	waitForTestSignal(t, allInitialGets, "initial cache lookups")
+	waitForTestSignal(
+		t,
+		allInitialGetsReturned,
+		"initial cache lookups to return",
+	)
+
+	close(releaseProvider)
+
+	waitForTestSignal(t, paletteEntered, "palette call")
+	close(releasePalette)
+
+	requestsDone := make(chan struct{})
+
+	go func() {
+		wg.Wait()
+		close(requestsDone)
+	}()
+
+	waitForTestSignal(t, requestsDone, "all movie requests")
+
+	if got := providerCalls.Load(); got != 1 {
+		t.Fatalf(
+			"expected one provider call, got %d",
+			got,
+		)
+	}
+
+	if got := paletteCalls.Load(); got != 1 {
+		t.Fatalf(
+			"expected one palette call, got %d",
+			got,
+		)
+	}
+
+	for i := 0; i < requests; i++ {
+		if errs[i] != nil {
+			t.Fatalf(
+				"request %d returned error: %v",
+				i,
+				errs[i],
+			)
+		}
+
+		if results[i] == nil {
+			t.Fatalf(
+				"request %d returned nil movie",
+				i,
+			)
+		}
+
+		if results[i].Palette == nil {
+			t.Fatalf(
+				"request %d returned no palette",
+				i,
+			)
+		}
+
+		assertMoviePaletteEqual(
+			t,
+			expectedPalette,
+			*results[i].Palette,
 		)
 	}
 }
