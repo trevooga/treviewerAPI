@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -59,6 +60,23 @@ const qPutMedia = `INSERT INTO u_media (uid, kind, data, updated_at) VALUES ($1,
 	ON CONFLICT (uid, kind) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`
 
 const qGetMedia = `SELECT data, updated_at FROM u_media WHERE uid = $1 AND kind = $2`
+
+// maxBannerPaletteBytes — тот же верхний предел, что у bounded-декодера
+// постеров. Баннер сверх этого размера не должен попадать в память
+// вызывающего кода.
+const maxBannerPaletteBytes = 8 << 20
+
+// ErrMediaTooLarge сообщает, что сохранённая картинка превышает безопасный
+// размер и не была прочитана.
+var ErrMediaTooLarge = errors.New("stored media exceeds the size limit")
+
+// qGetBannerForPalette выбирает ровно ту версию баннера, которую профиль уже
+// вернул в banner_at. CASE не отдаёт data, если размер превышает лимит,
+// поэтому слишком большие байты не материализуются на клиенте.
+const qGetBannerForPalette = `SELECT octet_length(data),
+		CASE WHEN octet_length(data) <= $3 THEN data END
+	FROM u_media
+	WHERE uid = $1 AND kind = 'banner' AND updated_at = $2`
 
 const qDeleteMedia = `DELETE FROM u_media WHERE uid = $1 AND kind = $2`
 
@@ -119,6 +137,44 @@ func (r *Repo) GetMedia(ctx context.Context, uid int64, kind string) ([]byte, ti
 		return nil, time.Time{}, fmt.Errorf("get media: %w", mapErr(err))
 	}
 	return data, updated, nil
+}
+
+// GetBannerForPalette читает точную версию сохранённого баннера, которую
+// профиль уже выбрал в ответе (владелец + banner_at + kind = 'banner').
+// Context применяется и к проверке размера, и к чтению данных; отсутствие
+// строки или замена баннера возвращают ErrNotFound, а превышение лимита —
+// ErrMediaTooLarge без материализации oversized-байтов.
+func (r *Repo) GetBannerForPalette(
+	ctx context.Context,
+	uid int64,
+	updatedAt time.Time,
+) ([]byte, error) {
+	var size int64
+	var data []byte
+	err := r.pool.QueryRow(
+		ctx,
+		qGetBannerForPalette,
+		uid,
+		updatedAt,
+		int64(maxBannerPaletteBytes),
+	).Scan(&size, &data)
+	if err != nil {
+		return nil, fmt.Errorf("get banner for palette: %w", mapErr(err))
+	}
+	if size > maxBannerPaletteBytes || int64(len(data)) > maxBannerPaletteBytes {
+		return nil, fmt.Errorf("get banner for palette: %w", ErrMediaTooLarge)
+	}
+	// CASE отдаёт data только когда серверный octet_length укладывается в
+	// лимит, поэтому длины обязаны совпадать. Расхождение означало бы, что
+	// прочитаны не те байты, и такие данные нельзя отдавать декодеру.
+	if int64(len(data)) != size {
+		return nil, fmt.Errorf(
+			"get banner for palette: size mismatch: reported %d, got %d",
+			size,
+			len(data),
+		)
+	}
+	return data, nil
 }
 
 func (r *Repo) DeleteMedia(ctx context.Context, uid int64, kind string) error {
