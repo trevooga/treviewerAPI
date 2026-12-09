@@ -179,7 +179,37 @@ func (c *Client) PosterPalette(
 		return fallback, err
 	}
 
-	img, err := decodePosterImage(body)
+	return PosterPaletteFromBytes(body)
+}
+
+// PosterPaletteFromBytes строит палитру из уже доступных байтов изображения,
+// например из сохранённого баннера профиля. Метод не выполняет сетевых
+// запросов: он использует те же ограничения на размер тела, стороны и число
+// пикселей, а также тот же декодер PNG/JPEG и проверку читаемости контраста,
+// что и загрузка постера. При ошибке возвращается нейтральная палитра вместе
+// с ошибкой, поэтому вызывающий код отличает отвергнутые или неразборчивые
+// байты от валидной палитры.
+func PosterPaletteFromBytes(
+	data []byte,
+) (model.MoviePalette, error) {
+
+	fallback := model.NeutralMoviePalette()
+
+	// Пустые байты заведомо не являются изображением. Проверка до
+	// декодера сохраняет контракт сетевого пути: вызывающий код получает
+	// нейтральную палитру и ошибку, поэтому пустой ввод нельзя спутать с
+	// валидной палитрой.
+	if len(data) == 0 {
+		return fallback, errors.New(
+			"kinopoisk: poster palette: image bytes are empty",
+		)
+	}
+
+	if posterBytesExceedLimit(data) {
+		return fallback, errPosterResponseTooLarge
+	}
+
+	img, err := decodePosterImage(data)
 	if err != nil {
 		return fallback, err
 	}
@@ -413,11 +443,18 @@ func readBoundedPosterBody(reader io.Reader) ([]byte, error) {
 		)
 	}
 
-	if len(body) > maxPosterResponseBytes {
+	if posterBytesExceedLimit(body) {
 		return nil, errPosterResponseTooLarge
 	}
 
 	return body, nil
+}
+
+// posterBytesExceedLimit проверяет общий лимит байтов изображения. Сетевая
+// загрузка и декодирование уже доступных байтов используют одну функцию,
+// поэтому лимит нельзя ослабить в одном из путей.
+func posterBytesExceedLimit(data []byte) bool {
+	return len(data) > maxPosterResponseBytes
 }
 
 // decodePosterImage проверяет формат и размеры по заголовку до полного

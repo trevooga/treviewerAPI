@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"cinema-api/internal/client/kinopoisk"
+	"cinema-api/internal/model"
 	"cinema-api/internal/repository"
 )
 
@@ -28,7 +30,18 @@ const (
 	maxKDFIterations = 5_000_000
 	maxPublicKeyLen  = 512
 	maxWrappedKeyLen = 2048
+
+	// maxConcurrentBannerPalettes ограничивает одновременное декодирование
+	// сохранённых обложек. Палитра необязательна, поэтому при занятых слотах
+	// запрос не создаёт фоновую очередь: он либо ждёт освобождения слота в
+	// рамках своего контекста, либо возвращает профиль без палитры.
+	maxConcurrentBannerPalettes = 4
 )
+
+// bannerPaletteSlots — процессный ограничитель дорогого декодирования
+// обложек. Палитра нигде не кэшируется, поэтому заменённая или удалённая
+// обложка не может получить устаревшие цвета.
+var bannerPaletteSlots = make(chan struct{}, maxConcurrentBannerPalettes)
 
 var tagColorRe = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 
@@ -38,6 +51,11 @@ type ProfileView struct {
 	CanMessage bool
 	IsFriend   bool
 	HasKeys    bool
+	// BannerPalette — необязательная палитра, вычисленная сервером из
+	// сохранённых байтов той обложки, которую профиль уже вернул в BannerAt.
+	// При отсутствии, ошибке чтения или декодирования поле остаётся nil, а
+	// остальные поля профиля возвращаются без изменений.
+	BannerPalette *model.MoviePalette `json:"banner_palette,omitempty"`
 }
 
 // ProfileService — профиль, настройки, картинки, ключи шифрования, отзывы и теги.
@@ -69,16 +87,70 @@ func (s *ProfileService) View(ctx context.Context, viewer, id int64) (ProfileVie
 		return ProfileView{}, err
 	}
 
-	if viewer <= 0 || viewer == id {
-		return view, nil
+	if viewer > 0 && viewer != id {
+		if view.IsFriend, err = s.repo.IsFriend(ctx, viewer, id); err != nil {
+			return ProfileView{}, err
+		}
+		if view.CanMessage, err = s.canMessage(ctx, viewer, p); err != nil {
+			return ProfileView{}, err
+		}
 	}
-	if view.IsFriend, err = s.repo.IsFriend(ctx, viewer, id); err != nil {
-		return ProfileView{}, err
-	}
-	if view.CanMessage, err = s.canMessage(ctx, viewer, p); err != nil {
-		return ProfileView{}, err
-	}
+
+	s.enrichBannerPalette(ctx, id, &view)
 	return view, nil
+}
+
+// enrichBannerPalette добавляет необязательную палитру, вычисленную из уже
+// сохранённой обложки. Источником служат только байты, которые repository
+// читает по точной идентичности обложки (uid + banner_at), поэтому палитра
+// не может относиться к другой или более новой картинке. Любая ошибка чтения,
+// превышение лимита, отмена контекста или непригодное изображение просто
+// оставляют палитру nil и не ломают ответ с профилем.
+func (s *ProfileService) enrichBannerPalette(ctx context.Context, id int64, view *ProfileView) {
+	if view == nil {
+		return
+	}
+	// Палитра действительна только вместе с той обложкой, которую профиль
+	// сейчас отдаёт. Сбрасываем возможное прошлое значение и не пытаемся
+	// читать медиа, если баннера нет или view относится к другому профилю.
+	view.BannerPalette = nil
+	if view.BannerAt == nil || view.BannerAt.IsZero() || view.ID != id {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	// Ожидание ограничено контекстом запроса; фоновой очереди и общего
+	// кэша нет, поэтому число одновременно декодируемых обложек ограничено
+	// размером канала.
+	select {
+	case bannerPaletteSlots <- struct{}{}:
+		defer func() { <-bannerPaletteSlots }()
+	case <-ctx.Done():
+		return
+	}
+
+	data, err := s.repo.GetBannerForPalette(ctx, id, *view.BannerAt)
+	if err != nil {
+		return
+	}
+
+	palette, err := kinopoisk.PosterPaletteFromBytes(data)
+	if err != nil {
+		return
+	}
+	if err := palette.Validate(); err != nil {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	view.BannerPalette = &palette
 }
 
 // canMessage: «друзья» — это люди, которых получатель сам добавил в друзья.

@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"cinema-api/internal/middleware"
+	"cinema-api/internal/model"
 	"cinema-api/internal/repository"
 	"cinema-api/internal/response"
 	"cinema-api/internal/service"
@@ -26,14 +27,18 @@ func NewProfileHandler(profiles *service.ProfileService, logger *slog.Logger) *P
 }
 
 type profileResponse struct {
-	ID              int64  `json:"id"`
-	DisplayName     string `json:"display_name"`
-	AvatarURL       string `json:"avatar_url"`
-	BannerURL       string `json:"banner_url"`
-	FavoriteMovieID int64  `json:"favorite_movie_id"`
-	CanMessage      bool   `json:"can_message"`
-	IsFriend        bool   `json:"is_friend"`
-	HasKeys         bool   `json:"has_keys"`
+	ID          int64  `json:"id"`
+	DisplayName string `json:"display_name"`
+	AvatarURL   string `json:"avatar_url"`
+	BannerURL   string `json:"banner_url"`
+	// BannerPalette — необязательная палитра сохранённой обложки. Поле
+	// опускается, когда обложка не отдаётся или палитру не удалось получить,
+	// поэтому старые клиенты продолжают получать прежний JSON.
+	BannerPalette   *model.MoviePalette `json:"banner_palette,omitempty"`
+	FavoriteMovieID int64               `json:"favorite_movie_id"`
+	CanMessage      bool                `json:"can_message"`
+	IsFriend        bool                `json:"is_friend"`
+	HasKeys         bool                `json:"has_keys"`
 	// MessagePolicy отдаётся только владельцу профиля.
 	MessagePolicy string `json:"message_policy,omitempty"`
 }
@@ -108,6 +113,14 @@ func toProfileResponse(v service.ProfileView, own bool) profileResponse {
 	}
 	if own {
 		out.MessagePolicy = v.MessagePolicy
+	}
+	// Палитра имеет смысл только вместе с отданной обложкой. Сервис уже
+	// проверил цвета, здесь дополнительно копируем значение, чтобы ответ не
+	// зависел от указателя во внутренней модели, и страхуемся от
+	// непровалидированных цветов.
+	if out.BannerURL != "" && v.BannerPalette != nil && v.BannerPalette.Validate() == nil {
+		palette := *v.BannerPalette
+		out.BannerPalette = &palette
 	}
 	return out
 }
